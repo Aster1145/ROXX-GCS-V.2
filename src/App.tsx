@@ -1,0 +1,910 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ARENA_DEPTH,
+  ARENA_WIDTH,
+  DEDUP_RADIUS_M,
+  REPLAY_DURATION_SEC,
+  clamp,
+  isPointBlocked,
+} from './data/arena';
+import { TelemetryBridgeClient, type IncomingTelemetryPatch } from './engine/liveBridge';
+import {
+  createInitialSimState,
+  pushEvent,
+  sampleReplayState,
+  stepSimulation,
+  type SimWorldState,
+} from './engine/telemetryEngine';
+import type {
+  DataSourceMode,
+  DetectedTarget,
+  FaultInjectionState,
+  FlightMode,
+  LiveBridgeConfig,
+  MapViewMode,
+  SafetyActionType,
+  VisionFeedMode,
+} from './types/gcs';
+import { exportMissionJson, exportTargetsCsv } from './utils/exportSnapshot';
+import { TopStatusBar, type WorkspaceTab } from './components/TopStatusBar';
+import { MissionControlStrip } from './components/MissionControlStrip';
+import { SlamMapCanvas } from './components/SlamMapCanvas';
+import { VisionPanel } from './components/VisionPanel';
+import { SpeedAltitudeGraph, type TelemetrySample } from './components/SpeedAltitudeGraph';
+import { DiagnosticsPanel } from './components/DiagnosticsPanel';
+import { BottomDock, type DockTab } from './components/BottomDock';
+import { BridgeConfigModal, SafetyConfirmModal, ShortcutsModal } from './components/Modals';
+
+const FEED_ORDER: VisionFeedMode[] = ['RGB_AI', 'STEREO_DEPTH', 'VIO_IMU', 'FLOW_TOF'];
+
+const DEFAULT_FAULTS: FaultInjectionState = {
+  vioDropout: false,
+  thermalSpike: false,
+  railSag: false,
+  imuVibration: false,
+  oakdLinkDrop: false,
+};
+
+interface ToastNotice {
+  id: number;
+  text: string;
+  tone: 'info' | 'warn' | 'crit' | 'ok';
+}
+
+export function App() {
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('OVERVIEW');
+  const [dataSource, setDataSource] = useState<DataSourceMode>('SIMULATION');
+  const [simState, setSimState] = useState<SimWorldState>(() => createInitialSimState(false));
+  const [simPaused, setSimPaused] = useState(false);
+
+  const [replaySec, setReplaySec] = useState(33);
+  const [replayPlaying, setReplayPlaying] = useState(true);
+  const [replaySpeed, setReplaySpeed] = useState(1);
+
+  const [faults, setFaults] = useState<FaultInjectionState>(DEFAULT_FAULTS);
+  const faultsRef = useRef(faults);
+  faultsRef.current = faults;
+
+  const [mapView, setMapView] = useState<MapViewMode>('2D');
+  const [visionFeed, setVisionFeed] = useState<VisionFeedMode>('RGB_AI');
+  const [showCostmap, setShowCostmap] = useState(true);
+  const [showWaypoints, setShowWaypoints] = useState(true);
+  const [showFov, setShowFov] = useState(true);
+
+  const [dockTab, setDockTab] = useState<DockTab>('TARGETS');
+  const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
+  const [replayVerifiedIds, setReplayVerifiedIds] = useState<Record<string, boolean>>({});
+  const [telemetryHistory, setTelemetryHistory] = useState<TelemetrySample[]>([]);
+
+  const [pendingSafety, setPendingSafety] = useState<SafetyActionType | null>(null);
+  const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [toast, setToast] = useState<ToastNotice | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [liveBridge, setLiveBridge] = useState<LiveBridgeConfig>({
+    url: 'ws://192.168.10.10:9090',
+    protocol: 'rosbridge_v2',
+    status: 'DISCONNECTED',
+    rxHz: 0,
+    rxTotal: 0,
+    lastError: null,
+  });
+  const bridgeClientRef = useRef<TelemetryBridgeClient | null>(null);
+  if (!bridgeClientRef.current) {
+    bridgeClientRef.current = new TelemetryBridgeClient();
+  }
+
+  const showToast = useCallback((text: string, tone: ToastNotice['tone'] = 'info') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ id: Date.now(), text, tone });
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      bridgeClientRef.current?.disconnect();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Main 10Hz telemetry update loop (Simulation & Replay timer)
+  useEffect(() => {
+    if (dataSource === 'SIMULATION' && !simPaused) {
+      let last = performance.now();
+      const id = window.setInterval(() => {
+        const now = performance.now();
+        const dt = (now - last) / 1000;
+        last = now;
+        setSimState((prev) => stepSimulation(prev, dt, faultsRef.current));
+      }, 100);
+      return () => window.clearInterval(id);
+    }
+
+    if (dataSource === 'REPLAY' && replayPlaying) {
+      let last = performance.now();
+      const id = window.setInterval(() => {
+        const now = performance.now();
+        const dt = ((now - last) / 1000) * replaySpeed;
+        last = now;
+        setReplaySec((prev) => {
+          const next = prev + dt;
+          return next >= REPLAY_DURATION_SEC ? 0 : next;
+        });
+      }, 100);
+      return () => window.clearInterval(id);
+    }
+  }, [dataSource, simPaused, replayPlaying, replaySpeed]);
+
+  // Active derived mission view state
+  const activeWorld = useMemo<SimWorldState>(() => {
+    if (dataSource === 'REPLAY') {
+      const snap = sampleReplayState(replaySec, faults);
+      if (Object.keys(replayVerifiedIds).length > 0) {
+        return {
+          ...snap,
+          targets: snap.targets.map((t) =>
+            replayVerifiedIds[t.id] ? { ...t, dedupStatus: 'LOGGED' } : t
+          ),
+        };
+      }
+      return snap;
+    }
+    if (dataSource === 'LIVE') {
+      const liveConnected = liveBridge.status === 'CONNECTED';
+      return {
+        ...simState,
+        telemetry: {
+          ...simState.telemetry,
+          links: {
+            companion: {
+              ...simState.telemetry.links.companion,
+              connected: liveConnected,
+              rateHz: liveConnected ? liveBridge.rxHz : 0,
+            },
+            fc: {
+              ...simState.telemetry.links.fc,
+              connected: liveConnected,
+            },
+            oakd: {
+              ...simState.telemetry.links.oakd,
+              connected: liveConnected && !faults.oakdLinkDrop,
+            },
+          },
+        },
+      };
+    }
+    return simState;
+  }, [dataSource, replaySec, faults, replayVerifiedIds, simState, liveBridge]);
+
+  // Rolling Speed & Altitude graph buffer
+  useEffect(() => {
+    const t = activeWorld.telemetry;
+    setTelemetryHistory((prev) => {
+      const last = prev[prev.length - 1];
+      if (last && Math.abs(t.missionSec - last.t) < 0.35) return prev;
+      return [
+        ...prev.slice(-48),
+        { t: t.missionSec, speed: t.pose.groundSpeed, alt: t.pose.z },
+      ];
+    });
+  }, [activeWorld.telemetry]);
+
+  const applyLivePatch = useCallback((patch: IncomingTelemetryPatch) => {
+    setSimState((prev) => {
+      const t = prev.telemetry;
+      const nextPose = {
+        ...t.pose,
+        x: patch.pose?.x ?? t.pose.x,
+        y: patch.pose?.y ?? t.pose.y,
+        z: patch.pose?.z ?? t.pose.z,
+        yawRad: patch.pose?.yawRad ?? t.pose.yawRad,
+        vx: patch.pose?.vx ?? t.pose.vx,
+        vy: patch.pose?.vy ?? t.pose.vy,
+        vz: patch.pose?.vz ?? t.pose.vz,
+        rollDeg: patch.pose?.rollDeg ?? t.pose.rollDeg,
+        pitchDeg: patch.pose?.pitchDeg ?? t.pose.pitchDeg,
+      };
+      nextPose.groundSpeed = +Math.hypot(nextPose.vx, nextPose.vy).toFixed(2);
+      const nextNav =
+        patch.vioActive === undefined
+          ? t.navSource
+          : patch.vioActive
+            ? 'VIO_PRIMARY'
+            : 'FLOW_TOF_FALLBACK';
+
+      const lastPt = prev.trajectory[prev.trajectory.length - 1];
+      const moved = !lastPt || Math.hypot(nextPose.x - lastPt.x, nextPose.y - lastPt.y) > 0.08;
+      const trajectory = moved
+        ? [...prev.trajectory.slice(-480), { x: nextPose.x, y: nextPose.y, z: nextPose.z, t: t.missionSec, navSource: nextNav }]
+        : prev.trajectory;
+
+      return {
+        ...prev,
+        trajectory,
+        telemetry: {
+          ...t,
+          pose: nextPose,
+          flightMode: patch.flightMode ?? t.flightMode,
+          armState: patch.armed === undefined ? t.armState : patch.armed ? 'ARMED' : 'DISARMED',
+          navSource: nextNav,
+          power: {
+            ...t.power,
+            packVoltage: patch.packVoltage ?? t.power.packVoltage,
+            packCurrent: patch.packCurrent ?? t.power.packCurrent,
+            remainingPct: patch.remainingPct ?? t.power.remainingPct,
+          },
+          perception: {
+            ...t.perception,
+            featureCount: patch.featureCount ?? t.perception.featureCount,
+            vioStatus: patch.vioActive === false ? 'LOST' : patch.vioActive === true ? 'LOCKED' : t.perception.vioStatus,
+            downwardTof: {
+              ...t.perception.downwardTof,
+              rangeM: patch.tofRangeM ?? t.perception.downwardTof.rangeM,
+            },
+          },
+        },
+      };
+    });
+  }, []);
+
+  const handleConnectBridge = useCallback(
+    (url: string, protocol: LiveBridgeConfig['protocol']) => {
+      setDataSource('LIVE');
+      setLiveBridge((prev) => ({ ...prev, url, protocol, lastError: null }));
+      bridgeClientRef.current?.connect(url, protocol, {
+        onStatus: (status, error) => {
+          setLiveBridge((prev) => ({
+            ...prev,
+            status,
+            lastError: error ?? null,
+            rxHz: status === 'CONNECTED' ? prev.rxHz : 0,
+          }));
+          if (status === 'CONNECTED') {
+            showToast(`Connected live bridge: ${url}`, 'ok');
+          }
+        },
+        onRate: (rxHz, rxTotal) => {
+          setLiveBridge((prev) => ({ ...prev, rxHz, rxTotal }));
+        },
+        onPatch: applyLivePatch,
+      });
+    },
+    [applyLivePatch, showToast]
+  );
+
+  const handleDisconnectBridge = useCallback(() => {
+    bridgeClientRef.current?.disconnect();
+    setLiveBridge((prev) => ({ ...prev, status: 'DISCONNECTED', rxHz: 0, lastError: null }));
+    showToast('WebSocket bridge disconnected', 'info');
+  }, [showToast]);
+
+  const handleDataSourceChange = useCallback(
+    (mode: DataSourceMode) => {
+      if (mode !== 'LIVE' && liveBridge.status !== 'DISCONNECTED') {
+        bridgeClientRef.current?.disconnect();
+        setLiveBridge((prev) => ({ ...prev, status: 'DISCONNECTED', rxHz: 0 }));
+      }
+      setDataSource(mode);
+      if (mode === 'REPLAY') {
+        showToast('Switched to recorded MCAP replay (airmouse_nidar_run07.mcap)', 'info');
+      } else if (mode === 'LIVE') {
+        setBridgeModalOpen(true);
+      } else {
+        showToast('Mock telemetry simulation active', 'info');
+      }
+    },
+    [liveBridge.status, showToast]
+  );
+
+  const handleModeChange = useCallback(
+    (mode: FlightMode) => {
+      if (dataSource === 'LIVE') {
+        bridgeClientRef.current?.sendCommand('SET_MODE', { mode });
+      }
+      if (dataSource === 'REPLAY') {
+        setDataSource('SIMULATION');
+      }
+      setSimState((prev) => {
+        const res = pushEvent(
+          prev.events,
+          prev.eventCounter,
+          prev.simStartEpochMs,
+          prev.telemetry.missionSec,
+          'NAV',
+          'MAVLINK',
+          `Flight mode command accepted: ${prev.telemetry.flightMode} → ${mode}.`
+        );
+        return {
+          ...prev,
+          events: res.events,
+          eventCounter: res.counter,
+          telemetry: {
+            ...prev.telemetry,
+            flightMode: mode,
+          },
+        };
+      });
+      showToast(
+        mode === 'GUIDED'
+          ? 'Mode: GUIDED — click open floor area on 2D map to send setpoint'
+          : `Flight mode set to ${mode}`,
+        'info'
+      );
+    },
+    [dataSource, showToast]
+  );
+
+  const handleConfirmSafety = useCallback(
+    (action: SafetyActionType) => {
+      setPendingSafety(null);
+      if (dataSource === 'LIVE') {
+        bridgeClientRef.current?.sendCommand(action);
+      }
+      if (dataSource === 'REPLAY') {
+        setReplayPlaying(false);
+        setDataSource('SIMULATION');
+      }
+
+      setSimState((prev) => {
+        const t = prev.telemetry;
+        if (action === 'HOLD') {
+          const res = pushEvent(prev.events, prev.eventCounter, prev.simStartEpochMs, t.missionSec, 'WARN', 'SAFETY', 'EMERGENCY HOLD engaged — AirMouse commanding zero-velocity LOITER hover.');
+          return {
+            ...prev,
+            events: res.events,
+            eventCounter: res.counter,
+            telemetry: { ...t, flightMode: 'LOITER', guidedGoal: null },
+          };
+        }
+        if (action === 'LAND') {
+          const res = pushEvent(prev.events, prev.eventCounter, prev.simStartEpochMs, t.missionSec, 'WARN', 'SAFETY', 'VERTICAL LAND engaged — controlled descent guided by downward ToF rangefinder.');
+          return {
+            ...prev,
+            events: res.events,
+            eventCounter: res.counter,
+            telemetry: { ...t, flightMode: 'LAND', guidedGoal: null },
+          };
+        }
+        if (action === 'KILL') {
+          const res = pushEvent(prev.events, prev.eventCounter, prev.simStartEpochMs, t.missionSec, 'CRIT', 'SAFETY', 'MAV_CMD_DO_FLIGHTTERMINATION transmitted — ALL ESC OUTPUTS CUT (KILLED).');
+          return {
+            ...prev,
+            events: res.events,
+            eventCounter: res.counter,
+            telemetry: { ...t, armState: 'KILLED', guidedGoal: null },
+          };
+        }
+        const nextArm = t.armState === 'ARMED' ? 'DISARMED' : 'ARMED';
+        const res = pushEvent(
+          prev.events,
+          prev.eventCounter,
+          prev.simStartEpochMs,
+          t.missionSec,
+          nextArm === 'ARMED' ? 'WARN' : 'INFO',
+          'SAFETY',
+          nextArm === 'ARMED'
+            ? 'Strix H7 ARMED via operator confirmation.'
+            : 'Strix H7 DISARMED — ESC outputs locked at 1000 µs.'
+        );
+        return {
+          ...prev,
+          events: res.events,
+          eventCounter: res.counter,
+          telemetry: {
+            ...t,
+            armState: nextArm,
+            flightMode: nextArm === 'ARMED' && t.armState === 'KILLED' ? 'LOITER' : t.flightMode,
+          },
+        };
+      });
+
+      if (action === 'KILL') showToast('EMERGENCY KILL EXECUTED — ESC OUTPUTS CUT', 'crit');
+      else if (action === 'HOLD') showToast('HOLD ENGAGED — Station-keeping in LOITER', 'warn');
+      else if (action === 'LAND') showToast('LAND ENGAGED — Descending on downward ToF', 'warn');
+      else showToast(activeWorld.telemetry.armState === 'ARMED' ? 'Vehicle DISARMED' : 'Vehicle ARMED', 'warn');
+    },
+    [dataSource, activeWorld.telemetry.armState, showToast]
+  );
+
+  const handleSetGuidedGoal = useCallback(
+    (x: number, y: number, z: number) => {
+      if (dataSource === 'LIVE') {
+        bridgeClientRef.current?.sendCommand('GOTO', { x, y, z });
+      }
+      setSimState((prev) => {
+        const res = pushEvent(
+          prev.events,
+          prev.eventCounter,
+          prev.simStartEpochMs,
+          prev.telemetry.missionSec,
+          'NAV',
+          'ROS2',
+          `Guided Nav2 setpoint dispatched: (${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)})m.`
+        );
+        return {
+          ...prev,
+          events: res.events,
+          eventCounter: res.counter,
+          telemetry: {
+            ...prev.telemetry,
+            guidedGoal: { x, y, z },
+          },
+        };
+      });
+      showToast(`Guided setpoint → (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)})m`, 'info');
+    },
+    [dataSource, showToast]
+  );
+
+  const handleToggleFault = useCallback(
+    (key: keyof FaultInjectionState) => {
+      const nextVal = !faultsRef.current[key];
+      const labels: Record<keyof FaultInjectionState, string> = {
+        vioDropout: nextVal ? 'Injected VIO dropout → Optical Flow + ToF fallback' : 'VIO fault cleared — relocalizing',
+        thermalSpike: nextVal ? 'Injected thermal spike (>75°C throttling active)' : 'Thermal spike cleared',
+        railSag: nextVal ? 'Injected 5V/12V buck sag & 6S1P cell imbalance' : 'Power rail fault cleared',
+        imuVibration: nextVal ? 'Injected Strix H7 high IMU vibration & clipping' : 'IMU vibration fault cleared',
+        oakdLinkDrop: nextVal ? 'Dropped OAK-D Lite USB3 video & VIO stream' : 'Restored OAK-D Lite USB3 link',
+      };
+      setFaults((prev) => ({ ...prev, [key]: nextVal }));
+      setSimState((st) => {
+        const res = pushEvent(
+          st.events,
+          st.eventCounter,
+          st.simStartEpochMs,
+          st.telemetry.missionSec,
+          nextVal ? 'WARN' : 'INFO',
+          'SIM',
+          labels[key]
+        );
+        return { ...st, events: res.events, eventCounter: res.counter };
+      });
+      showToast(labels[key], nextVal ? 'warn' : 'ok');
+    },
+    [showToast]
+  );
+
+  const handleSpawnTarget = useCallback(() => {
+    if (dataSource === 'REPLAY') setDataSource('SIMULATION');
+    const nextNum =
+      simState.targets.reduce((max, t) => {
+        const n = parseInt(t.id.replace(/\D/g, ''), 10);
+        return Number.isFinite(n) ? Math.max(max, n) : max;
+      }, 5) + 1;
+    const createdId = `TGT-${String(nextNum).padStart(2, '0')}`;
+
+    setSimState((prev) => {
+      const { pose, missionSec } = prev.telemetry;
+      let tx = pose.x + Math.cos(pose.yawRad) * 2.5;
+      let ty = pose.y + Math.sin(pose.yawRad) * 2.5;
+      if (isPointBlocked(tx, ty, 0.35)) {
+        tx = clamp(pose.x + Math.cos(pose.yawRad) * 1.45, 0.9, ARENA_WIDTH - 0.9);
+        ty = clamp(pose.y + Math.sin(pose.yawRad) * 1.45, 0.9, ARENA_DEPTH - 0.9);
+      }
+      const postures: DetectedTarget['posture'][] = ['SEATED', 'SUPINE', 'CROUCHED', 'PARTIAL_OCCLUDED'];
+      const posture = postures[nextNum % postures.length];
+      const conf = +(0.84 + (nextNum % 11) * 0.01).toFixed(2);
+      const nowIso = new Date().toISOString();
+
+      const item: DetectedTarget = {
+        id: createdId,
+        label: 'PERSON',
+        posture,
+        x: +tx.toFixed(2),
+        y: +ty.toFixed(2),
+        z: posture === 'SUPINE' ? 0.34 : 0.56,
+        uncertaintyM: 0.12,
+        confidence: conf,
+        firstSeenSec: missionSec,
+        lastSeenSec: missionSec,
+        firstSeenIso: nowIso,
+        lastSeenIso: nowIso,
+        sightings: 1,
+        mergedDuplicates: 0,
+        dedupStatus: 'NEW',
+        roomLabel: 'OAK-D FOV Projection',
+        distanceAtDetectM: +Math.hypot(tx - pose.x, ty - pose.y).toFixed(2),
+        bboxHint: { w: posture === 'SUPINE' ? 0.85 : 0.64, h: posture === 'SUPINE' ? 0.62 : 1.04 },
+      };
+
+      const res = pushEvent(
+        prev.events,
+        prev.eventCounter,
+        prev.simStartEpochMs,
+        missionSec,
+        'DETECT',
+        'OAK-D',
+        `NEW target ${createdId} [PERSON · ${posture}] stereo-projected @ (${item.x.toFixed(2)}, ${item.y.toFixed(2)}, ${item.z.toFixed(2)})m · conf ${Math.round(conf * 100)}%`
+      );
+      return {
+        ...prev,
+        targets: [item, ...prev.targets],
+        events: res.events,
+        eventCounter: res.counter,
+      };
+    });
+
+    setSelectedTargetId(createdId);
+    showToast(`New victim detection ${createdId} projected into SLAM map`, 'crit');
+  }, [dataSource, simState.targets, showToast]);
+
+  const handleSimulateDedup = useCallback(() => {
+    if (dataSource === 'REPLAY') setDataSource('SIMULATION');
+    const target = simState.targets[0];
+    if (!target) {
+      showToast('No logged targets yet — spawn a target first', 'warn');
+      return;
+    }
+    const jitterM = +(0.18 + Math.random() * 0.42).toFixed(2);
+    const nextSightings = target.sightings + 1;
+
+    setSimState((prev) => {
+      const nowSec = prev.telemetry.missionSec;
+      const updatedTargets = prev.targets.map((t) =>
+        t.id === target.id
+          ? {
+              ...t,
+              sightings: t.sightings + 1,
+              mergedDuplicates: t.mergedDuplicates + 1,
+              lastSeenSec: nowSec,
+              lastSeenIso: new Date().toISOString(),
+              uncertaintyM: +Math.max(0.05, t.uncertaintyM - 0.01).toFixed(2),
+              confidence: +Math.min(0.99, t.confidence + 0.01).toFixed(2),
+              dedupStatus: (t.dedupStatus === 'LOGGED' ? 'LOGGED' : 'MERGED') as DetectedTarget['dedupStatus'],
+            }
+          : t
+      );
+      const res = pushEvent(
+        prev.events,
+        prev.eventCounter,
+        prev.simStartEpochMs,
+        nowSec,
+        'INFO',
+        'ROS2',
+        `DEDUP MERGE: Re-detection Δ=${jitterM}m (< ${DEDUP_RADIUS_M}m) matched existing ${target.id} — sightings ×${nextSightings}, no duplicate created.`
+      );
+      return {
+        ...prev,
+        targets: updatedTargets,
+        events: res.events,
+        eventCounter: res.counter,
+      };
+    });
+    setSelectedTargetId(target.id);
+    showToast(`Merged duplicate sighting (Δ=${jitterM}m) into ${target.id} (×${nextSightings})`, 'ok');
+  }, [dataSource, simState.targets, showToast]);
+
+  const handleAcknowledgeTarget = useCallback(
+    (id: string) => {
+      if (dataSource === 'REPLAY') {
+        setReplayVerifiedIds((prev) => ({ ...prev, [id]: true }));
+        showToast(`${id} marked VERIFIED & LOGGED`, 'ok');
+        return;
+      }
+      setSimState((prev) => {
+        const res = pushEvent(
+          prev.events,
+          prev.eventCounter,
+          prev.simStartEpochMs,
+          prev.telemetry.missionSec,
+          'INFO',
+          'ROS2',
+          `Operator verified and locked ${id} into deduplicated rescue manifest.`
+        );
+        return {
+          ...prev,
+          targets: prev.targets.map((t) => (t.id === id ? { ...t, dedupStatus: 'LOGGED' } : t)),
+          events: res.events,
+          eventCounter: res.counter,
+        };
+      });
+      showToast(`${id} verified & logged in manifest`, 'ok');
+    },
+    [dataSource, showToast]
+  );
+
+  const handleTriggerLoopClosure = useCallback(() => {
+    setSimState((prev) => {
+      const nextCount = prev.telemetry.perception.loopClosures + 1;
+      const before = prev.telemetry.perception.accumulatedDriftM;
+      const after = +Math.max(0.02, before * 0.22).toFixed(2);
+      const res = pushEvent(
+        prev.events,
+        prev.eventCounter,
+        prev.simStartEpochMs,
+        prev.telemetry.missionSec,
+        'NAV',
+        'RADXA',
+        `SLAM pose-graph loop closure #${nextCount} converged — drift snapped ${before.toFixed(2)}m → ${after.toFixed(2)}m.`
+      );
+      return {
+        ...prev,
+        events: res.events,
+        eventCounter: res.counter,
+        telemetry: {
+          ...prev.telemetry,
+          perception: {
+            ...prev.telemetry.perception,
+            loopClosures: nextCount,
+            lastLoopClosureSec: prev.telemetry.missionSec,
+            accumulatedDriftM: after,
+          },
+        },
+      };
+    });
+    showToast('SLAM loop closure converged — drift reset', 'ok');
+  }, [showToast]);
+
+  const handleResetMission = useCallback(() => {
+    setFaults(DEFAULT_FAULTS);
+    setSelectedTargetId(null);
+    setSimPaused(false);
+    setTelemetryHistory([]);
+    setSimState(createInitialSimState(true));
+    showToast('Sortie reset — launching from Home pad H', 'info');
+  }, [showToast]);
+
+  const handleExportJson = useCallback(() => {
+    const file = exportMissionJson(activeWorld.telemetry, activeWorld.targets, activeWorld.events);
+    showToast(`Exported ${file}`, 'ok');
+  }, [activeWorld, showToast]);
+
+  const handleExportCsv = useCallback(() => {
+    const file = exportTargetsCsv(activeWorld.targets, activeWorld.events);
+    showToast(`Exported ${file}`, 'ok');
+  }, [activeWorld, showToast]);
+
+  const handleWorkspaceTabChange = useCallback((tab: WorkspaceTab) => {
+    setWorkspaceTab(tab);
+    if (tab === 'TARGETS') setDockTab('TARGETS');
+    else if (tab === 'LOGBOOK') setDockTab('LOG');
+  }, []);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if (pendingSafety) return;
+
+      if (e.key === 'Escape') {
+        if (bridgeModalOpen) setBridgeModalOpen(false);
+        else if (shortcutsOpen) setShortcutsOpen(false);
+        else if (selectedTargetId) setSelectedTargetId(null);
+        else if (workspaceTab !== 'OVERVIEW') setWorkspaceTab('OVERVIEW');
+        return;
+      }
+
+      if (isTyping || bridgeModalOpen) return;
+
+      if (e.key === ' ') {
+        e.preventDefault();
+        setPendingSafety('HOLD');
+      } else if ((e.key === 'l' || e.key === 'L') && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        setPendingSafety('LAND');
+      } else if (e.key === 'K' && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        setPendingSafety('KILL');
+      } else if (e.key === '1') {
+        setMapView('2D');
+      } else if (e.key === '2') {
+        setMapView('3D');
+      } else if (e.key === 'v' || e.key === 'V') {
+        setVisionFeed((prev) => FEED_ORDER[(FEED_ORDER.indexOf(prev) + 1) % FEED_ORDER.length]);
+      } else if (e.key === 'd' || e.key === 'D') {
+        handleToggleFault('vioDropout');
+      } else if (e.key === 'p' || e.key === 'P') {
+        if (dataSource === 'REPLAY') setReplayPlaying((v) => !v);
+        else if (dataSource === 'SIMULATION') setSimPaused((v) => !v);
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingSafety, bridgeModalOpen, shortcutsOpen, selectedTargetId, workspaceTab, dataSource, handleToggleFault]);
+
+  const newTargetCount = activeWorld.targets.filter((t) => t.dedupStatus === 'NEW').length;
+
+  return (
+    <div className="h-screen overflow-hidden flex flex-col bg-[#111214] text-[#e8eaed]">
+      {/* 1. Matte-Graphite Top Navigation Bar */}
+      <TopStatusBar
+        telemetry={activeWorld.telemetry}
+        activeTab={workspaceTab}
+        targetCount={activeWorld.targets.length}
+        newTargetCount={newTargetCount}
+        dataSource={dataSource}
+        liveBridge={liveBridge}
+        manualVioFault={faults.vioDropout || faults.oakdLinkDrop}
+        onTabChange={handleWorkspaceTabChange}
+        onSafetyAction={setPendingSafety}
+        onRestoreVio={() => {
+          setFaults((prev) => ({ ...prev, vioDropout: false, oakdLinkDrop: false }));
+          showToast('OAK-D Lite VIO tracking restored', 'ok');
+        }}
+        onDismissBanner={() =>
+          setSimState((prev) => ({
+            ...prev,
+            telemetry: { ...prev.telemetry, alertBannerDismissed: true },
+          }))
+        }
+        onOpenBridgeModal={() => setBridgeModalOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
+
+      {/* 2. Top Mission Control & Parameter Strip */}
+      <MissionControlStrip
+        telemetry={activeWorld.telemetry}
+        dataSource={dataSource}
+        simPaused={simPaused}
+        targetCount={activeWorld.targets.length}
+        showCostmap={showCostmap}
+        showWaypoints={showWaypoints}
+        showFov={showFov}
+        onToggleCostmap={() => setShowCostmap((v) => !v)}
+        onToggleWaypoints={() => setShowWaypoints((v) => !v)}
+        onToggleFov={() => setShowFov((v) => !v)}
+        onModeChange={handleModeChange}
+        onSafetyAction={setPendingSafety}
+        onToggleSimPause={() => setSimPaused((v) => !v)}
+        onResetMission={handleResetMission}
+        onExportJson={handleExportJson}
+        onExportCsv={handleExportCsv}
+        onOpenBench={() => {
+          setDockTab('SIM');
+          setWorkspaceTab('LOGBOOK');
+        }}
+      />
+
+      {/* 3. Full-Bleed Interactive Stage */}
+      <main className="relative flex-1 min-h-0 overflow-hidden">
+        {workspaceTab === 'OVERVIEW' && (
+          <>
+            <SlamMapCanvas
+              telemetry={activeWorld.telemetry}
+              trajectory={activeWorld.trajectory}
+              waypoints={activeWorld.waypoints}
+              targets={activeWorld.targets}
+              viewMode={mapView}
+              selectedTargetId={selectedTargetId}
+              showCostmap={showCostmap}
+              showWaypoints={showWaypoints}
+              showFov={showFov}
+              onViewModeChange={setMapView}
+              onSelectTarget={setSelectedTargetId}
+              onAcknowledgeTarget={handleAcknowledgeTarget}
+              onSetGuidedGoal={handleSetGuidedGoal}
+            />
+
+            {/* Floating Left HUD Column: Altitude + Live OAK-D Camera + Stacked Telemetry */}
+            <div className="pointer-events-none absolute top-3 left-3 bottom-3 z-10 flex flex-col justify-between overflow-y-auto">
+              <VisionPanel
+                telemetry={activeWorld.telemetry}
+                targets={activeWorld.targets}
+                feedMode={visionFeed}
+                onFeedModeChange={setVisionFeed}
+              />
+            </div>
+
+            {/* Floating Bottom-Right HUD: Speed & Altitude Graph + Coordinate Footer */}
+            <div className="pointer-events-none hidden sm:block absolute bottom-3 right-3 z-10">
+              <SpeedAltitudeGraph
+                samples={telemetryHistory}
+                x={activeWorld.telemetry.pose.x}
+                y={activeWorld.telemetry.pose.y}
+                z={activeWorld.telemetry.pose.z}
+                navLabel={
+                  activeWorld.telemetry.navSource === 'FLOW_TOF_FALLBACK'
+                    ? 'EKF3 Flow + ToF'
+                    : 'EKF3 OAK-D VIO'
+                }
+              />
+            </div>
+          </>
+        )}
+
+        {workspaceTab === 'DIAGNOSTICS' && (
+          <div className="h-full p-3 bg-[#121316]">
+            <DiagnosticsPanel telemetry={activeWorld.telemetry} />
+          </div>
+        )}
+
+        {(workspaceTab === 'TARGETS' || workspaceTab === 'LOGBOOK') && (
+          <div className="h-full p-3 bg-[#121316]">
+            <BottomDock
+              activeTab={dockTab}
+              collapsed={false}
+              targets={activeWorld.targets}
+              events={activeWorld.events}
+              selectedTargetId={selectedTargetId}
+              dataSource={dataSource}
+              simPaused={simPaused}
+              replaySec={replaySec}
+              replayPlaying={replayPlaying}
+              replaySpeed={replaySpeed}
+              faults={faults}
+              liveBridge={liveBridge}
+              onTabChange={(t) => {
+                setDockTab(t);
+                setWorkspaceTab(t === 'TARGETS' ? 'TARGETS' : 'LOGBOOK');
+              }}
+              onToggleCollapse={() => setWorkspaceTab('OVERVIEW')}
+              onSelectTarget={(id) => {
+                setSelectedTargetId(id);
+                setWorkspaceTab('OVERVIEW');
+              }}
+              onAcknowledgeTarget={handleAcknowledgeTarget}
+              onExportJson={handleExportJson}
+              onExportCsv={handleExportCsv}
+              onDataSourceChange={handleDataSourceChange}
+              onToggleSimPause={() => setSimPaused((v) => !v)}
+              onReplaySeek={(sec) => {
+                setReplaySec(sec);
+                setReplayPlaying(false);
+              }}
+              onToggleReplayPlay={() => setReplayPlaying((v) => !v)}
+              onReplaySpeedChange={setReplaySpeed}
+              onToggleFault={handleToggleFault}
+              onSpawnTarget={handleSpawnTarget}
+              onSimulateDedup={handleSimulateDedup}
+              onTriggerLoopClosure={handleTriggerLoopClosure}
+              onResetMission={handleResetMission}
+              onOpenBridgeModal={() => setBridgeModalOpen(true)}
+            />
+          </div>
+        )}
+      </main>
+
+      {/* Modals */}
+      <SafetyConfirmModal
+        action={pendingSafety}
+        telemetry={activeWorld.telemetry}
+        onConfirm={handleConfirmSafety}
+        onCancel={() => setPendingSafety(null)}
+      />
+      <BridgeConfigModal
+        open={bridgeModalOpen}
+        config={liveBridge}
+        onClose={() => setBridgeModalOpen(false)}
+        onConnect={handleConnectBridge}
+        onDisconnect={handleDisconnectBridge}
+        onUseSim={() => handleDataSourceChange('SIMULATION')}
+      />
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      {/* Transient Operator Feedback Toast */}
+      {toast && (
+        <div
+          key={toast.id}
+          role="status"
+          className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-40 rounded-lg px-3.5 py-2 border text-[11.5px] font-medium shadow-2xl pointer-events-none ${
+            toast.tone === 'crit'
+              ? 'bg-[#2a1416] border-red-500/70 text-red-100'
+              : toast.tone === 'warn'
+                ? 'bg-[#261d12] border-[#e59a6e]/70 text-amber-100'
+                : toast.tone === 'ok'
+                  ? 'bg-[#13251e] border-emerald-500/55 text-emerald-100'
+                  : 'bg-[#1d2026] border-white/15 text-[#e8eaed]'
+          }`}
+        >
+          {toast.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
