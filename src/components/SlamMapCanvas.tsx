@@ -3,6 +3,8 @@ import {
   Box,
   CheckCircle2,
   Crosshair,
+  Eye,
+  EyeOff,
   Grid2x2,
   LocateFixed,
   MapPin,
@@ -15,21 +17,21 @@ import {
   ARENA_DEPTH,
   ARENA_OBSTACLES,
   ARENA_WIDTH,
-  CAMERA_HFOV_RAD,
-  CAMERA_MAX_RANGE_M,
-  COSTMAP_INFLATION,
+  CELL_FREE,
+  CELL_OCCUPIED,
   DEDUP_RADIUS_M,
   HOME_POSITION,
   LOW_TEXTURE_ZONES,
-  ROOM_LABELS,
-  STATIC_POINT_CLOUD,
+  SLAM_CELL_SIZE,
+  SLAM_COLS,
+  SLAM_ROWS,
   SURVIVOR_ROOMS,
-  castArenaRay,
   clamp,
   formatMissionTime,
   headingDegFromYaw,
   isPointBlocked,
 } from '../data/arena';
+import type { Point2D, ScanRay } from '../engine/slamPlanner';
 import type {
   DetectedTarget,
   MapViewMode,
@@ -44,6 +46,10 @@ interface SlamMapCanvasProps {
   trajectory: TrajectoryPoint[];
   waypoints: Waypoint[];
   targets: DetectedTarget[];
+  discoveredGrid: Int8Array;
+  costmapGrid: Uint8Array;
+  plannedPath: Point2D[];
+  scanRays: ScanRay[];
   viewMode: MapViewMode;
   selectedTargetId: string | null;
   showCostmap: boolean;
@@ -66,6 +72,10 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
   trajectory,
   waypoints,
   targets,
+  discoveredGrid,
+  costmapGrid,
+  plannedPath,
+  scanRays,
   viewMode,
   selectedTargetId,
   showCostmap,
@@ -82,6 +92,7 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
   const transform2DRef = useRef<{ scale: number; ox: number; oy: number }>({ scale: 36, ox: 40, oy: 40 });
 
   const [followDrone, setFollowDrone] = useState(false);
+  const [showGroundTruth, setShowGroundTruth] = useState(false);
 
   const pan2DRef = useRef({ x: 0, y: 0 });
   const zoom2DRef = useRef(1.0);
@@ -101,24 +112,34 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
     trajectory,
     waypoints,
     targets,
+    discoveredGrid,
+    costmapGrid,
+    plannedPath,
+    scanRays,
     viewMode,
     selectedTargetId,
     showCostmap,
     showWaypoints,
     showFov,
     followDrone,
+    showGroundTruth,
   });
   latestRef.current = {
     telemetry,
     trajectory,
     waypoints,
     targets,
+    discoveredGrid,
+    costmapGrid,
+    plannedPath,
+    scanRays,
     viewMode,
     selectedTargetId,
     showCostmap,
     showWaypoints,
     showFov,
     followDrone,
+    showGroundTruth,
   };
 
   const handleRecenter = useCallback(() => {
@@ -212,26 +233,37 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
       const aw = ARENA_WIDTH * scale;
       const ah = ARENA_DEPTH * scale;
 
-      // Subtle explored arena floor
-      ctx.fillStyle = '#16191d';
+      // Dark unexplored fog-of-war background for the 15x15m arena
+      ctx.fillStyle = '#0b0d10';
       ctx.fillRect(ax0, ay0, aw, ah);
 
-      // 6 x (2m x 2m) Green Survivor Rooms (S1..S6 from Annexure 5)
-      for (const room of SURVIVOR_ROOMS) {
-        const rx = toSx(room.x);
-        const ry = toSy(room.y + room.h);
-        const rw = room.w * scale;
-        const rh = room.h * scale;
-        ctx.fillStyle = 'rgba(74, 222, 128, 0.12)';
-        ctx.strokeStyle = 'rgba(74, 222, 128, 0.30)';
-        ctx.lineWidth = 1;
-        ctx.fillRect(rx, ry, rw, rh);
-        ctx.strokeRect(rx, ry, rw, rh);
+      // Render Discovered SLAM Occupancy Grid (FREE, OCCUPIED, and Costmap buffer)
+      const cellPx = SLAM_CELL_SIZE * scale;
+      for (let r = 0; r < SLAM_ROWS; r++) {
+        for (let c = 0; c < SLAM_COLS; c++) {
+          const idx = r * SLAM_COLS + c;
+          const cellVal = s.discoveredGrid[idx];
+          if (cellVal === -1) continue; // UNKNOWN stays dark fog-of-war
 
-        ctx.fillStyle = 'rgba(134, 239, 172, 0.65)';
-        ctx.font = '600 10px Inter, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(room.code, rx + rw / 2, ry + rh / 2 + 3.5);
+          const cx = toSx(c * SLAM_CELL_SIZE);
+          const cy = toSy((r + 1) * SLAM_CELL_SIZE);
+
+          if (cellVal === CELL_FREE) {
+            ctx.fillStyle = '#181c22';
+            ctx.fillRect(cx, cy, cellPx + 0.6, cellPx + 0.6);
+
+            if (s.showCostmap && s.costmapGrid[idx] === 1) {
+              ctx.fillStyle = 'rgba(239, 68, 68, 0.11)';
+              ctx.fillRect(cx, cy, cellPx + 0.6, cellPx + 0.6);
+            }
+          } else if (cellVal === CELL_OCCUPIED) {
+            ctx.fillStyle = '#424a59';
+            ctx.fillRect(cx, cy, cellPx + 0.6, cellPx + 0.6);
+            ctx.strokeStyle = '#6c768a';
+            ctx.lineWidth = 0.8;
+            ctx.strokeRect(cx, cy, cellPx, cellPx);
+          }
+        }
       }
 
       // Clean low-contrast 1m grid
@@ -267,191 +299,96 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
         }
       }
 
-      // Low-texture smoke corridor warning zone
-      for (const z of LOW_TEXTURE_ZONES) {
-        const zx = toSx(z.x);
-        const zy = toSy(z.y + z.h);
-        const zw = z.w * scale;
-        const zh = z.h * scale;
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(zx, zy, zw, zh);
-        ctx.fillStyle = 'rgba(229, 154, 110, 0.06)';
-        ctx.fill();
-        ctx.clip();
-        ctx.strokeStyle = 'rgba(229, 154, 110, 0.14)';
-        ctx.lineWidth = 1;
-        for (let d = -zh; d < zw + zh; d += 12) {
-          ctx.beginPath();
-          ctx.moveTo(zx + d, zy + zh);
-          ctx.lineTo(zx + d + zh, zy);
-          ctx.stroke();
-        }
-        ctx.restore();
-
-        ctx.save();
-        ctx.setLineDash([4, 4]);
-        ctx.strokeStyle = 'rgba(229, 154, 110, 0.42)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(zx, zy, zw, zh);
-        ctx.restore();
-
-        if (scale > 22) {
-          ctx.fillStyle = 'rgba(229, 154, 110, 0.78)';
-          ctx.font = '500 9px Inter, sans-serif';
+      // Optional Ground-Truth Debug Overlay (OFF by default)
+      if (s.showGroundTruth) {
+        for (const room of SURVIVOR_ROOMS) {
+          const rx = toSx(room.x);
+          const ry = toSy(room.y + room.h);
+          const rw = room.w * scale;
+          const rh = room.h * scale;
+          ctx.fillStyle = 'rgba(74, 222, 128, 0.10)';
+          ctx.strokeStyle = 'rgba(74, 222, 128, 0.35)';
+          ctx.lineWidth = 1;
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeRect(rx, ry, rw, rh);
+          ctx.fillStyle = 'rgba(134, 239, 172, 0.7)';
+          ctx.font = '600 10px Inter, sans-serif';
           ctx.textAlign = 'center';
-          ctx.fillText(z.label, zx + zw / 2, zy + 13);
+          ctx.fillText(room.code, rx + rw / 2, ry + rh / 2 + 3.5);
         }
-      }
 
-      // Nav2 Costmap Inflation
-      if (s.showCostmap) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(ax0, ay0, aw, ah);
-        ctx.clip();
-        const inf = COSTMAP_INFLATION * scale;
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.055)';
-        ctx.strokeStyle = 'rgba(239, 68, 68, 0.14)';
-        ctx.lineWidth = 0.8;
+        for (const z of LOW_TEXTURE_ZONES) {
+          const zx = toSx(z.x);
+          const zy = toSy(z.y + z.h);
+          const zw = z.w * scale;
+          const zh = z.h * scale;
+          ctx.save();
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = 'rgba(229, 154, 110, 0.55)';
+          ctx.fillStyle = 'rgba(229, 154, 110, 0.08)';
+          ctx.fillRect(zx, zy, zw, zh);
+          ctx.strokeRect(zx, zy, zw, zh);
+          ctx.restore();
+        }
+
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+        ctx.lineWidth = 1;
         for (const o of ARENA_OBSTACLES) {
-          const ox = toSx(o.x) - inf;
-          const oy = toSy(o.y + o.h) - inf;
-          const ow = o.w * scale + inf * 2;
-          const oh = o.h * scale + inf * 2;
-          ctx.fillRect(ox, oy, ow, oh);
-          ctx.strokeRect(ox, oy, ow, oh);
-        }
-        ctx.restore();
-      }
-
-      // Sector labels
-      if (scale > 20) {
-        for (const r of ROOM_LABELS) {
-          ctx.textAlign = 'center';
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
-          ctx.font = '500 9.5px Inter, sans-serif';
-          ctx.fillText(`${r.code} · ${r.name}`, toSx(r.x), toSy(r.y));
+          ctx.strokeRect(toSx(o.x), toSy(o.y + o.h), o.w * scale, o.h * scale);
         }
       }
 
-      // Raycasted OAK-D Lite FOV Frustum
+      // Active Onboard Sensor Scan Rays & Depth Cone
       const { pose, navSource, links } = s.telemetry;
-      if (s.showFov && links.oakd.connected) {
-        const rays = 44;
-        const half = CAMERA_HFOV_RAD / 2;
+      if (s.showFov && links.oakd.connected && s.scanRays.length > 0) {
         const dsx = toSx(pose.x);
         const dsy = toSy(pose.y);
         const isFb = navSource === 'FLOW_TOF_FALLBACK';
 
         ctx.beginPath();
         ctx.moveTo(dsx, dsy);
-        const hitPts: Array<[number, number]> = [];
-        for (let i = 0; i <= rays; i++) {
-          const ang = pose.yawRad - half + (i / rays) * CAMERA_HFOV_RAD;
-          const hit = castArenaRay(pose.x, pose.y, ang, isFb ? 4.2 : CAMERA_MAX_RANGE_M);
-          const hx = toSx(hit.x);
-          const hy = toSy(hit.y);
-          ctx.lineTo(hx, hy);
-          if (hit.obstacle) hitPts.push([hx, hy]);
+        for (const ray of s.scanRays) {
+          ctx.lineTo(toSx(ray.x2), toSy(ray.y2));
         }
         ctx.closePath();
-
-        const grad = ctx.createRadialGradient(dsx, dsy, 4, dsx, dsy, (isFb ? 4.2 : CAMERA_MAX_RANGE_M) * scale);
-        if (isFb) {
-          grad.addColorStop(0, 'rgba(229, 154, 110, 0.20)');
-          grad.addColorStop(1, 'rgba(229, 154, 110, 0.015)');
-        } else {
-          grad.addColorStop(0, 'rgba(143, 168, 232, 0.20)');
-          grad.addColorStop(1, 'rgba(143, 168, 232, 0.015)');
-        }
-        ctx.fillStyle = grad;
+        ctx.fillStyle = isFb ? 'rgba(229, 154, 110, 0.14)' : 'rgba(143, 168, 232, 0.14)';
         ctx.fill();
 
-        ctx.fillStyle = isFb ? 'rgba(229, 154, 110, 0.65)' : 'rgba(143, 168, 232, 0.72)';
-        for (let i = 0; i < hitPts.length; i++) {
-          ctx.fillRect(hitPts[i][0] - 1.2, hitPts[i][1] - 1.2, 2.4, 2.4);
+        ctx.strokeStyle = isFb ? 'rgba(229, 154, 110, 0.24)' : 'rgba(143, 168, 232, 0.24)';
+        ctx.lineWidth = 0.7;
+        for (const ray of s.scanRays) {
+          ctx.beginPath();
+          ctx.moveTo(dsx, dsy);
+          ctx.lineTo(toSx(ray.x2), toSy(ray.y2));
+          ctx.stroke();
+          if (ray.hit) {
+            ctx.fillStyle = isFb ? '#e59a6e' : '#8fa8e8';
+            ctx.fillRect(toSx(ray.x2) - 1.2, toSy(ray.y2) - 1.2, 2.4, 2.4);
+          }
         }
       }
 
-      // Architectural Walls / Pillars / Debris
-      for (const o of ARENA_OBSTACLES) {
-        const ox = toSx(o.x);
-        const oy = toSy(o.y + o.h);
-        const ow = o.w * scale;
-        const oh = o.h * scale;
-        if (o.kind === 'wall') {
-          ctx.fillStyle = '#262930';
-          ctx.strokeStyle = '#484e5a';
-          ctx.lineWidth = 1.2;
-        } else if (o.kind === 'pillar') {
-          ctx.fillStyle = '#2d3139';
-          ctx.strokeStyle = '#5a6170';
-          ctx.lineWidth = 1.2;
-        } else if (o.kind === 'debris') {
-          ctx.fillStyle = '#2d2925';
-          ctx.strokeStyle = '#6c6257';
-          ctx.lineWidth = 1;
-        } else {
-          ctx.fillStyle = '#232b32';
-          ctx.strokeStyle = '#4a5c6c';
-          ctx.lineWidth = 1;
-        }
-        ctx.fillRect(ox, oy, ow, oh);
-        ctx.strokeRect(ox, oy, ow, oh);
-      }
-
-      // Periwinkle Route Ribbon & Numbered Square Waypoint Badges (like reference photo)
-      if (s.showWaypoints && s.waypoints.length > 0) {
+      // Planned A* Frontier Path (dashed periwinkle line)
+      if (s.showWaypoints && s.plannedPath.length > 0) {
         ctx.save();
-        ctx.strokeStyle = 'rgba(143, 168, 232, 0.58)';
-        ctx.lineWidth = 3.2;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
+        ctx.setLineDash([5, 5]);
+        ctx.strokeStyle = 'rgba(143, 168, 232, 0.82)';
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        s.waypoints.forEach((wp, i) => {
-          const sx = toSx(wp.x);
-          const sy = toSy(wp.y);
-          if (i === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
-        });
+        ctx.moveTo(toSx(pose.x), toSy(pose.y));
+        for (const pt of s.plannedPath) {
+          ctx.lineTo(toSx(pt.x), toSy(pt.y));
+        }
         ctx.stroke();
         ctx.restore();
 
-        for (const wp of s.waypoints) {
-          const sx = toSx(wp.x);
-          const sy = toSy(wp.y);
-          const isActive = wp.id === s.telemetry.activeWaypointId && s.telemetry.flightMode === 'AUTO';
-
-          if (isActive) {
-            ctx.beginPath();
-            ctx.arc(sx, sy, 12 + pulse * 4, 0, Math.PI * 2);
-            ctx.strokeStyle = `rgba(143, 168, 232, ${0.55 - pulse * 0.35})`;
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
-          }
-
-          const size = isActive ? 18 : 15;
-          const r = 4;
-          const bx = sx - size / 2;
-          const by = sy - size / 2;
-
-          ctx.fillStyle = isActive ? '#8fa8e8' : wp.reached ? '#6476a6' : '#3d4558';
-          ctx.strokeStyle = isActive ? '#ffffff' : 'rgba(255,255,255,0.22)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.roundRect(bx, by, size, size, r);
-          ctx.fill();
-          ctx.stroke();
-
-          ctx.fillStyle = isActive ? '#111316' : '#f1f3f5';
-          ctx.font = '600 9.5px Inter, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(String(wp.id), sx, sy + 0.5);
-          ctx.textBaseline = 'alphabetic';
-        }
+        const goal = s.plannedPath[s.plannedPath.length - 1];
+        const gx = toSx(goal.x);
+        const gy = toSy(goal.y);
+        ctx.fillStyle = '#8fa8e8';
+        ctx.beginPath();
+        ctx.arc(gx, gy, 4, 0, Math.PI * 2);
+        ctx.fill();
       }
 
       // Guided Click-to-Fly Goal
@@ -737,23 +674,44 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
         ctx.fill();
       }
 
-      // 3D Green Survivor Rooms (S1..S6) & Launch Area
-      for (const room of SURVIVOR_ROOMS) {
-        const r0 = project(room.x, room.y, 0.01);
-        const r1 = project(room.x + room.w, room.y, 0.01);
-        const r2 = project(room.x + room.w, room.y + room.h, 0.01);
-        const r3 = project(room.x, room.y + room.h, 0.01);
-        if (r0 && r1 && r2 && r3) {
-          ctx.fillStyle = 'rgba(74, 222, 128, 0.14)';
+      // Optional Ground-Truth 3D Debug Overlay (OFF by default)
+      if (s.showGroundTruth) {
+        for (const room of SURVIVOR_ROOMS) {
+          const r0 = project(room.x, room.y, 0.01);
+          const r1 = project(room.x + room.w, room.y, 0.01);
+          const r2 = project(room.x + room.w, room.y + room.h, 0.01);
+          const r3 = project(room.x, room.y + room.h, 0.01);
+          if (r0 && r1 && r2 && r3) {
+            ctx.fillStyle = 'rgba(74, 222, 128, 0.12)';
+            ctx.beginPath();
+            ctx.moveTo(r0.sx, r0.sy);
+            ctx.lineTo(r1.sx, r1.sy);
+            ctx.lineTo(r2.sx, r2.sy);
+            ctx.lineTo(r3.sx, r3.sy);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+        for (const o of ARENA_OBSTACLES) {
+          const hVis = Math.min(2.1, o.heightM);
+          const b0 = project(o.x, o.y, 0);
+          const b1 = project(o.x + o.w, o.y, 0);
+          const b2 = project(o.x + o.w, o.y + o.h, 0);
+          const b3 = project(o.x, o.y + o.h, 0);
+          const t0 = project(o.x, o.y, hVis);
+          const t1 = project(o.x + o.w, o.y, hVis);
+          const t2 = project(o.x + o.w, o.y + o.h, hVis);
+          const t3 = project(o.x, o.y + o.h, hVis);
+          if (!b0 || !b1 || !b2 || !b3 || !t0 || !t1 || !t2 || !t3) continue;
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+          ctx.lineWidth = 0.8;
           ctx.beginPath();
-          ctx.moveTo(r0.sx, r0.sy);
-          ctx.lineTo(r1.sx, r1.sy);
-          ctx.lineTo(r2.sx, r2.sy);
-          ctx.lineTo(r3.sx, r3.sy);
-          ctx.closePath();
-          ctx.fill();
+          ctx.moveTo(b0.sx, b0.sy); ctx.lineTo(b1.sx, b1.sy); ctx.lineTo(b2.sx, b2.sy); ctx.lineTo(b3.sx, b3.sy); ctx.closePath();
+          ctx.moveTo(t0.sx, t0.sy); ctx.lineTo(t1.sx, t1.sy); ctx.lineTo(t2.sx, t2.sy); ctx.lineTo(t3.sx, t3.sy); ctx.closePath();
+          ctx.stroke();
         }
       }
+
       const lp = project(HOME_POSITION.x, HOME_POSITION.y, 0.01);
       if (lp) {
         ctx.fillStyle = 'rgba(74, 222, 128, 0.35)';
@@ -787,102 +745,62 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
         ctx.stroke();
       }
 
-      for (const z of LOW_TEXTURE_ZONES) {
-        const p0 = project(z.x, z.y, 0.02);
-        const p1 = project(z.x + z.w, z.y, 0.02);
-        const p2 = project(z.x + z.w, z.y + z.h, 0.02);
-        const p3 = project(z.x, z.y + z.h, 0.02);
-        if (p0 && p1 && p2 && p3) {
-          ctx.fillStyle = 'rgba(229, 154, 110, 0.12)';
-          ctx.strokeStyle = 'rgba(229, 154, 110, 0.48)';
-          ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          ctx.moveTo(p0.sx, p0.sy);
-          ctx.lineTo(p1.sx, p1.sy);
-          ctx.lineTo(p2.sx, p2.sy);
-          ctx.lineTo(p3.sx, p3.sy);
-          ctx.closePath();
-          ctx.fill();
-          ctx.stroke();
-        }
-      }
-
-      for (const o of ARENA_OBSTACLES) {
-        const hVis = o.kind === 'wall' ? Math.min(2.1, o.heightM) : o.heightM;
-        const b0 = project(o.x, o.y, 0);
-        const b1 = project(o.x + o.w, o.y, 0);
-        const b2 = project(o.x + o.w, o.y + o.h, 0);
-        const b3 = project(o.x, o.y + o.h, 0);
-        const t0 = project(o.x, o.y, hVis);
-        const t1 = project(o.x + o.w, o.y, hVis);
-        const t2 = project(o.x + o.w, o.y + o.h, hVis);
-        const t3 = project(o.x, o.y + o.h, hVis);
-        if (!b0 || !b1 || !b2 || !b3 || !t0 || !t1 || !t2 || !t3) continue;
-
-        ctx.strokeStyle =
-          o.kind === 'debris'
-            ? 'rgba(166, 150, 130, 0.28)'
-            : 'rgba(255, 255, 255, 0.14)';
-        ctx.lineWidth = 0.9;
-        ctx.beginPath();
-        ctx.moveTo(b0.sx, b0.sy); ctx.lineTo(b1.sx, b1.sy); ctx.lineTo(b2.sx, b2.sy); ctx.lineTo(b3.sx, b3.sy); ctx.closePath();
-        ctx.moveTo(t0.sx, t0.sy); ctx.lineTo(t1.sx, t1.sy); ctx.lineTo(t2.sx, t2.sy); ctx.lineTo(t3.sx, t3.sy); ctx.closePath();
-        ctx.moveTo(b0.sx, b0.sy); ctx.lineTo(t0.sx, t0.sy);
-        ctx.moveTo(b1.sx, b1.sy); ctx.lineTo(t1.sx, t1.sy);
-        ctx.moveTo(b2.sx, b2.sy); ctx.lineTo(t2.sx, t2.sy);
-        ctx.moveTo(b3.sx, b3.sy); ctx.lineTo(t3.sx, t3.sy);
-        ctx.stroke();
-      }
-
+      // Live 3D SLAM Point Cloud & Wall Pillars built strictly from DISCOVERED OCCUPIED cells
       const { pose, navSource } = s.telemetry;
-      for (let i = 0; i < STATIC_POINT_CLOUD.length; i++) {
-        const pt = STATIC_POINT_CLOUD[i];
-        const zClamped = pt.kind === 'wall' ? pt.z * 0.68 : pt.z;
-        const pr = project(pt.x, pt.y, zClamped);
-        if (!pr) continue;
+      for (let r = 0; r < SLAM_ROWS; r++) {
+        for (let c = 0; c < SLAM_COLS; c++) {
+          const idx = r * SLAM_COLS + c;
+          if (s.discoveredGrid[idx] !== CELL_OCCUPIED) continue;
+          const wx = (c + 0.5) * SLAM_CELL_SIZE;
+          const wy = (r + 0.5) * SLAM_CELL_SIZE;
+          const nearDrone = Math.hypot(wx - pose.x, wy - pose.y) < 4.8;
 
-        const nearDrone = Math.hypot(pt.x - pose.x, pt.y - pose.y) < 5.6;
-        if (nearDrone) {
-          ctx.fillStyle = navSource === 'FLOW_TOF_FALLBACK' ? 'rgba(229, 154, 110, 0.78)' : 'rgba(143, 168, 232, 0.85)';
-        } else {
-          ctx.fillStyle = 'rgba(160, 170, 185, 0.35)';
+          const base = project(wx, wy, 0);
+          const top = project(wx, wy, 1.85);
+          if (base && top) {
+            ctx.strokeStyle = nearDrone
+              ? navSource === 'FLOW_TOF_FALLBACK'
+                ? 'rgba(229, 154, 110, 0.35)'
+                : 'rgba(143, 168, 232, 0.35)'
+              : 'rgba(130, 142, 162, 0.20)';
+            ctx.lineWidth = nearDrone ? 1.3 : 0.9;
+            ctx.beginPath();
+            ctx.moveTo(base.sx, base.sy);
+            ctx.lineTo(top.sx, top.sy);
+            ctx.stroke();
+          }
+
+          for (const zLayer of [0.45, 1.15, 1.85]) {
+            const pr = project(wx, wy, zLayer);
+            if (!pr) continue;
+            ctx.fillStyle = nearDrone
+              ? navSource === 'FLOW_TOF_FALLBACK'
+                ? 'rgba(229, 154, 110, 0.85)'
+                : 'rgba(143, 168, 232, 0.88)'
+              : 'rgba(170, 180, 198, 0.48)';
+            const sz = nearDrone ? 2.2 : 1.6;
+            ctx.fillRect(pr.sx - sz * 0.5, pr.sy - sz * 0.5, sz, sz);
+          }
         }
-        const sz = nearDrone ? 2.1 : 1.5;
-        ctx.fillRect(pr.sx - sz * 0.5, pr.sy - sz * 0.5, sz, sz);
       }
 
-      if (s.showWaypoints) {
-        ctx.strokeStyle = 'rgba(143, 168, 232, 0.58)';
-        ctx.lineWidth = 2.4;
+      // 3D Planned A* Frontier Path
+      if (s.showWaypoints && s.plannedPath.length > 0) {
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(143, 168, 232, 0.78)';
+        ctx.lineWidth = 2;
         ctx.beginPath();
-        let started = false;
-        for (const wp of s.waypoints) {
-          const pr = project(wp.x, wp.y, wp.z);
-          if (!pr) continue;
-          if (!started) { ctx.moveTo(pr.sx, pr.sy); started = true; }
-          else ctx.lineTo(pr.sx, pr.sy);
+        const pStart = project(pose.x, pose.y, pose.z);
+        if (pStart) {
+          ctx.moveTo(pStart.sx, pStart.sy);
+          for (const pt of s.plannedPath) {
+            const pr = project(pt.x, pt.y, 1.25);
+            if (pr) ctx.lineTo(pr.sx, pr.sy);
+          }
         }
         ctx.stroke();
-
-        for (const wp of s.waypoints) {
-          const top = project(wp.x, wp.y, wp.z);
-          const bot = project(wp.x, wp.y, 0);
-          if (!top || !bot) continue;
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
-          ctx.lineWidth = 0.9;
-          ctx.beginPath();
-          ctx.moveTo(bot.sx, bot.sy);
-          ctx.lineTo(top.sx, top.sy);
-          ctx.stroke();
-          ctx.fillStyle = wp.id === s.telemetry.activeWaypointId ? '#8fa8e8' : '#3d4558';
-          ctx.beginPath();
-          ctx.roundRect(top.sx - 6, top.sy - 6, 12, 12, 3);
-          ctx.fill();
-          ctx.fillStyle = '#f1f3f5';
-          ctx.font = '600 8px Inter, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText(String(wp.id), top.sx, top.sy + 3);
-        }
+        ctx.restore();
       }
 
       if (s.trajectory.length >= 2) {
@@ -1135,6 +1053,20 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
       {/* Top-Right Map Controls + Circular Compass Dial (matching Photo 1 & 2) */}
       <div className="absolute top-3 right-3 flex flex-col items-end gap-2 z-10">
         <div className="gcs-hud-card rounded-xl p-1 flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setShowGroundTruth((v) => !v)}
+            title="Show Ground Truth (Debug)"
+            className={`h-7 px-2 rounded-lg flex items-center gap-1 text-[10px] font-medium transition-colors ${
+              showGroundTruth
+                ? 'bg-[#e59a6e]/25 text-[#f3b692]'
+                : 'text-[#8c929c] hover:text-white'
+            }`}
+          >
+            {showGroundTruth ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            <span>GT</span>
+          </button>
+          <div className="h-4 w-px bg-white/[0.08] mx-0.5" />
           <button
             type="button"
             onClick={() => setFollowDrone((v) => !v)}

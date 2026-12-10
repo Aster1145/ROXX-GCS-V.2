@@ -62,10 +62,18 @@ export interface GroundTruthVictim {
 export const ARENA_WIDTH = 15;
 export const ARENA_DEPTH = 15;
 export const ARENA_CEILING = 2.44;
-export const COSTMAP_INFLATION = 0.24;
+export const COSTMAP_INFLATION = 0.35; // ~0.4m safety buffer around discovered occupied cells
 export const DEDUP_RADIUS_M = 1.25;
-export const CAMERA_HFOV_RAD = (72 * Math.PI) / 180; // Luxonis OAK-D Lite RGB/Stereo HFOV
-export const CAMERA_MAX_RANGE_M = 6.5;
+export const CAMERA_HFOV_RAD = (120 * Math.PI) / 180; // 120° forward OAK-D Lite stereo depth FOV
+export const CAMERA_MAX_RANGE_M = 4.5; // 4.5m max SLAM sensor range
+
+// Occupancy Grid Constants (0.25m resolution -> 60 x 60 = 3600 cells)
+export const SLAM_CELL_SIZE = 0.25;
+export const SLAM_COLS = Math.round(ARENA_WIDTH / SLAM_CELL_SIZE);
+export const SLAM_ROWS = Math.round(ARENA_DEPTH / SLAM_CELL_SIZE);
+export const CELL_UNKNOWN = -1;
+export const CELL_FREE = 0;
+export const CELL_OCCUPIED = 1;
 
 // 2ft x 2ft (0.61m x 0.61m) Launch Area just outside bottom-left entry/exit
 export const HOME_POSITION = { x: 0.5, y: -0.7, z: 0 };
@@ -110,157 +118,133 @@ function vWall(id: string, x: number, y1: number, y2: number): ArenaObstacle {
   };
 }
 
-// 15x15m Reference Maze Layout (1m corridors, 2x2m survivor rooms, bottom-left entry/exit)
-export const ARENA_OBSTACLES: ArenaObstacle[] = [
-  // Perimeter walls (south wall leaves x=0..1 open for Launch Area)
-  hWall('perim-s', 1, 15, 0),
-  hWall('perim-n', 0, 15, 15),
-  vWall('perim-w', 0, 0, 15),
-  vWall('perim-e', 15, 0, 15),
+// Deterministic PRNG
+function mulberry32(seed: number) {
+  let a = seed;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
-  // Horizontal maze walls (y = 1..14)
-  hWall('h-1a', 1, 5, 1),
-  hWall('h-1b', 8, 11, 1),
-  hWall('h-1c', 12, 14, 1),
+/**
+ * Generates a guaranteed 100%-connected 15x15m maze with 1m corridors,
+ * preserving the 6 (2m x 2m) survivor rooms (S1..S6), the Low-Lux corridor,
+ * and the bottom-left Launch Area entrance.
+ */
+function buildReferenceMazeObstacles(): ArenaObstacle[] {
+  const N = 15;
+  // Track open passages between adjacent 1m x 1m cells
+  // openH[x][y] = passage between (x, y-1) and (x, y) across horizontal line y (y=1..14)
+  // openV[x][y] = passage between (x-1, y) and (x, y) across vertical line x (x=1..14)
+  const openH: boolean[][] = Array.from({ length: N }, () => Array(N + 1).fill(false));
+  const openV: boolean[][] = Array.from({ length: N + 1 }, () => Array(N).fill(false));
 
-  hWall('h-2a', 0, 1, 2),
-  hWall('h-2b', 2, 4, 2), // S1 south
-  hWall('h-2c', 9, 10, 2),
-  hWall('h-2d', 11, 12, 2), // S3 south
+  // Pre-open interiors of the 6 (2m x 2m) survivor rooms
+  for (const r of SURVIVOR_ROOMS) {
+    openV[r.x + 1][r.y] = true;
+    openV[r.x + 1][r.y + 1] = true;
+    openH[r.x][r.y + 1] = true;
+    openH[r.x + 1][r.y + 1] = true;
+  }
 
-  hWall('h-3a', 1, 2, 3),
-  hWall('h-3b', 5, 8, 3), // S2 north
-  hWall('h-3c', 10, 11, 3),
-  hWall('h-3d', 13, 14, 3),
+  // Keep Low-Lux corridor (x: 9..12, y: 5..6) open along X
+  openV[10][5] = true;
+  openV[11][5] = true;
 
-  hWall('h-4a', 2, 3, 4), // S1 north
-  hWall('h-4b', 4, 6, 4),
-  hWall('h-4c', 8, 10, 4),
-  hWall('h-4d', 11, 13, 4), // S3 north
+  // Randomized DFS spanning tree so all 225 cells are guaranteed reachable from (0, 0)
+  const rand = mulberry32(20262705);
+  const visited: boolean[][] = Array.from({ length: N }, () => Array(N).fill(false));
 
-  hWall('h-5a', 1, 5, 5),
-  hWall('h-5b', 6, 9, 5),
-  hWall('h-5c', 10, 14, 5),
+  const isInsideRoom = (cx: number, cy: number) =>
+    SURVIVOR_ROOMS.find((r) => cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h);
 
-  hWall('h-6a', 0, 2, 6),
-  hWall('h-6b', 3, 6, 6),
-  hWall('h-6c', 7, 11, 6),
-  hWall('h-6d', 12, 14, 6),
+  const stack: Array<[number, number]> = [[0, 0]];
+  visited[0][0] = true;
 
-  hWall('h-7a', 1, 4, 7),
-  hWall('h-7b', 5, 6, 7),
-  hWall('h-7c', 7, 8, 7), // S5 south
-  hWall('h-7d', 9, 12, 7),
-  hWall('h-7e', 13, 15, 7),
+  while (stack.length > 0) {
+    const [cx, cy] = stack[stack.length - 1];
+    const dirs: Array<[number, number]> = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    // Shuffle directions deterministically
+    for (let i = dirs.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [dirs[i], dirs[j]] = [dirs[j], dirs[i]];
+    }
 
-  hWall('h-8a', 1, 2, 8), // S4 south
-  hWall('h-8b', 4, 5, 8),
-  hWall('h-8c', 12, 13, 8), // S6 south
+    let moved = false;
+    for (const [dx, dy] of dirs) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      if (nx < 0 || nx >= N || ny < 0 || ny >= N || visited[nx][ny]) continue;
+      visited[nx][ny] = true;
+      if (dx === 1) openV[cx + 1][cy] = true;
+      else if (dx === -1) openV[cx][cy] = true;
+      else if (dy === 1) openH[cx][cy + 1] = true;
+      else if (dy === -1) openH[cx][cy] = true;
+      stack.push([nx, ny]);
+      moved = true;
+      break;
+    }
+    if (!moved) stack.pop();
+  }
 
-  hWall('h-9a', 3, 4, 9),
-  hWall('h-9b', 7, 9, 9), // S5 north
-  hWall('h-9c', 10, 12, 9),
+  // Add a few tactical corridor loops (outside rooms) for realistic indoor multi-path navigation
+  for (let x = 1; x < N - 1; x++) {
+    for (let y = 1; y < N - 1; y++) {
+      if (isInsideRoom(x, y)) continue;
+      if (rand() < 0.08 && !isInsideRoom(x + 1, y)) openV[x + 1][y] = true;
+      if (rand() < 0.08 && !isInsideRoom(x, y + 1)) openH[x][y + 1] = true;
+    }
+  }
 
-  hWall('h-10a', 1, 3, 10), // S4 north
-  hWall('h-10b', 4, 7, 10),
-  hWall('h-10c', 8, 10, 10),
-  hWall('h-10d', 12, 14, 10), // S6 north
+  const walls: ArenaObstacle[] = [
+    // Perimeter walls (south wall leaves x=0..1 open for Launch Area)
+    hWall('perim-s', 1, 15, 0),
+    hWall('perim-n', 0, 15, 15),
+    vWall('perim-w', 0, 0, 15),
+    vWall('perim-e', 15, 0, 15),
+  ];
 
-  hWall('h-11a', 0, 2, 11),
-  hWall('h-11b', 3, 5, 11),
-  hWall('h-11c', 6, 9, 11),
-  hWall('h-11d', 10, 13, 11),
+  // Merge contiguous horizontal wall segments
+  for (let y = 1; y < N; y++) {
+    let start: number | null = null;
+    for (let x = 0; x <= N; x++) {
+      const closed = x < N && !openH[x][y];
+      if (closed && start === null) {
+        start = x;
+      } else if (!closed && start !== null) {
+        walls.push(hWall(`h-${y}-${start}`, start, x, y));
+        start = null;
+      }
+    }
+  }
 
-  hWall('h-12a', 1, 4, 12),
-  hWall('h-12b', 5, 8, 12),
-  hWall('h-12c', 9, 11, 12),
-  hWall('h-12d', 12, 14, 12),
+  // Merge contiguous vertical wall segments
+  for (let x = 1; x < N; x++) {
+    let start: number | null = null;
+    for (let y = 0; y <= N; y++) {
+      const closed = y < N && !openV[x][y];
+      if (closed && start === null) {
+        start = y;
+      } else if (!closed && start !== null) {
+        walls.push(vWall(`v-${x}-${start}`, x, start, y));
+        start = null;
+      }
+    }
+  }
 
-  hWall('h-13a', 2, 6, 13),
-  hWall('h-13b', 7, 10, 13),
-  hWall('h-13c', 11, 14, 13),
+  return walls;
+}
 
-  hWall('h-14a', 1, 3, 14),
-  hWall('h-14b', 4, 7, 14),
-  hWall('h-14c', 8, 12, 14),
-  hWall('h-14d', 13, 14, 14),
-
-  // Vertical maze walls (x = 1..14)
-  vWall('v-1a', 1, 1, 2),
-  vWall('v-1b', 1, 3, 5),
-  vWall('v-1c', 1, 7, 10), // S4 west
-  vWall('v-1d', 1, 12, 14),
-
-  vWall('v-2a', 2, 2, 4), // S1 west
-  vWall('v-2b', 2, 6, 7),
-  vWall('v-2c', 2, 10, 11),
-  vWall('v-2d', 2, 13, 14),
-
-  vWall('v-3a', 3, 1, 2),
-  vWall('v-3b', 3, 8, 10), // S4 east
-  vWall('v-3c', 3, 11, 12),
-  vWall('v-3d', 3, 14, 15),
-
-  vWall('v-4a', 4, 2, 4), // S1 east
-  vWall('v-4b', 4, 5, 6),
-  vWall('v-4c', 4, 7, 9),
-  vWall('v-4d', 4, 10, 11),
-  vWall('v-4e', 4, 12, 13),
-
-  vWall('v-5a', 5, 0, 3),
-  vWall('v-5b', 5, 4, 5),
-  vWall('v-5c', 5, 7, 8),
-  vWall('v-5d', 5, 11, 13),
-
-  vWall('v-6a', 6, 1, 3), // S2 west
-  vWall('v-6b', 6, 4, 6),
-  vWall('v-6c', 6, 8, 10),
-  vWall('v-6d', 6, 13, 14),
-
-  vWall('v-7a', 7, 3, 5),
-  vWall('v-7b', 7, 7, 9), // S5 west
-  vWall('v-7c', 7, 10, 11),
-  vWall('v-7d', 7, 12, 14),
-
-  vWall('v-8a', 8, 1, 3), // S2 east
-  vWall('v-8b', 8, 4, 5),
-  vWall('v-8c', 8, 6, 7),
-  vWall('v-8d', 8, 9, 10),
-  vWall('v-8e', 8, 11, 12),
-
-  vWall('v-9a', 9, 0, 2),
-  vWall('v-9b', 9, 3, 4),
-  vWall('v-9c', 9, 7, 9), // S5 east
-  vWall('v-9d', 9, 10, 11),
-  vWall('v-9e', 9, 12, 13),
-
-  vWall('v-10a', 10, 2, 5),
-  vWall('v-10b', 10, 6, 8),
-  vWall('v-10c', 10, 9, 11),
-  vWall('v-10d', 10, 13, 14),
-
-  vWall('v-11a', 11, 0, 1),
-  vWall('v-11b', 11, 2, 4), // S3 west
-  vWall('v-11c', 11, 5, 6),
-  vWall('v-11d', 11, 8, 10),
-  vWall('v-11e', 11, 11, 13),
-
-  vWall('v-12a', 12, 1, 2),
-  vWall('v-12b', 12, 4, 5),
-  vWall('v-12c', 12, 6, 7),
-  vWall('v-12d', 12, 8, 10), // S6 west
-  vWall('v-12e', 12, 13, 15),
-
-  vWall('v-13a', 13, 2, 4), // S3 east
-  vWall('v-13b', 13, 5, 6),
-  vWall('v-13c', 13, 7, 8),
-  vWall('v-13d', 13, 10, 12),
-
-  vWall('v-14a', 14, 1, 3),
-  vWall('v-14b', 14, 4, 6),
-  vWall('v-14c', 14, 8, 10), // S6 east
-  vWall('v-14d', 14, 11, 14),
-];
+export const ARENA_OBSTACLES: ArenaObstacle[] = buildReferenceMazeObstacles();
 
 export const LOW_TEXTURE_ZONES: LowTextureZone[] = [
   {
@@ -282,33 +266,17 @@ export const ROOM_LABELS: RoomLabel[] = SURVIVOR_ROOMS.map((r) => ({
   y: r.y + r.h / 2,
 }));
 
-// Autonomous 1m-corridor sweep visiting S1 -> S2 -> S3 -> S6 -> S5 -> S4 -> Launch Area
-export const DEFAULT_WAYPOINTS: Waypoint[] = [
-  { id: 1, label: 'WP-1', x: 0.5, y: 0.5, z: 1.25, action: 'TAKEOFF', reached: true },
-  { id: 2, label: 'WP-2', x: 4.5, y: 0.5, z: 1.25, action: 'CORRIDOR', reached: true },
-  { id: 3, label: 'WP-3', x: 4.5, y: 1.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 4, label: 'WP-4', x: 3.5, y: 2.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 5, label: 'WP-5', x: 5.5, y: 1.5, z: 1.25, action: 'CORRIDOR', reached: false },
-  { id: 6, label: 'WP-6', x: 7.5, y: 0.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 7, label: 'WP-7', x: 10.5, y: 0.5, z: 1.25, action: 'CORRIDOR', reached: false },
-  { id: 8, label: 'WP-8', x: 12.5, y: 2.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 9, label: 'WP-9', x: 14.5, y: 3.5, z: 1.25, action: 'CORRIDOR', reached: false },
-  { id: 10, label: 'WP-10', x: 14.5, y: 6.5, z: 1.25, action: 'CORRIDOR', reached: false },
-  { id: 11, label: 'WP-11', x: 13.5, y: 8.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 12, label: 'WP-12', x: 9.5, y: 5.5, z: 1.25, action: 'CORRIDOR', reached: false },
-  { id: 13, label: 'WP-13', x: 8.5, y: 7.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 14, label: 'WP-14', x: 2.5, y: 8.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 15, label: 'WP-15', x: 0.5, y: 5.5, z: 1.25, action: 'RTL', reached: false },
-];
+// Waypoints are now populated dynamically by the Frontier + A* Planner
+export const DEFAULT_WAYPOINTS: Waypoint[] = [];
 
-// 6 Ground-Truth Survivors (S1..S6) placed at the red marker locations in Annexure 5
+// 6 Ground-Truth Survivors (S1..S6) placed inside the 6 (2m x 2m) rooms
 export const GROUND_TRUTH_VICTIMS: GroundTruthVictim[] = [
   {
     id: 'S1',
     label: 'PERSON',
     posture: 'SUPINE',
-    x: 2.35,
-    y: 3.05,
+    x: 2.65,
+    y: 2.95,
     z: 0.34,
     baseConfidence: 0.94,
     roomLabel: 'Room S1 (2×2m)',
@@ -319,8 +287,8 @@ export const GROUND_TRUTH_VICTIMS: GroundTruthVictim[] = [
     id: 'S2',
     label: 'PERSON',
     posture: 'SEATED',
-    x: 7.45,
-    y: 1.35,
+    x: 7.05,
+    y: 1.85,
     z: 0.58,
     baseConfidence: 0.91,
     roomLabel: 'Room S2 (2×2m)',
@@ -331,8 +299,8 @@ export const GROUND_TRUTH_VICTIMS: GroundTruthVictim[] = [
     id: 'S3',
     label: 'PERSON',
     posture: 'CROUCHED',
-    x: 11.45,
-    y: 2.45,
+    x: 11.95,
+    y: 2.85,
     z: 0.52,
     baseConfidence: 0.88,
     roomLabel: 'Room S3 (2×2m)',
@@ -343,8 +311,8 @@ export const GROUND_TRUTH_VICTIMS: GroundTruthVictim[] = [
     id: 'S4',
     label: 'PERSON',
     posture: 'SUPINE',
-    x: 2.35,
-    y: 9.25,
+    x: 2.05,
+    y: 8.95,
     z: 0.34,
     baseConfidence: 0.92,
     roomLabel: 'Room S4 (2×2m)',
@@ -355,8 +323,8 @@ export const GROUND_TRUTH_VICTIMS: GroundTruthVictim[] = [
     id: 'S5',
     label: 'PERSON',
     posture: 'PARTIAL_OCCLUDED',
-    x: 7.35,
-    y: 8.15,
+    x: 7.95,
+    y: 8.05,
     z: 0.44,
     baseConfidence: 0.86,
     roomLabel: 'Room S5 (2×2m)',
@@ -367,8 +335,8 @@ export const GROUND_TRUTH_VICTIMS: GroundTruthVictim[] = [
     id: 'S6',
     label: 'PERSON',
     posture: 'SEATED',
-    x: 13.35,
-    y: 9.25,
+    x: 13.05,
+    y: 8.95,
     z: 0.56,
     baseConfidence: 0.90,
     roomLabel: 'Room S6 (2×2m)',
@@ -390,18 +358,6 @@ export const REPLAY_MARKERS: ReplayMarker[] = [
   { sec: 82, label: 'S5 Detected', kind: 'DETECT' },
   { sec: 96, label: 'S4 Detected', kind: 'DETECT' },
 ];
-
-// Deterministic PRNG for repeatable 3D stereo SLAM point cloud sampling
-function mulberry32(seed: number) {
-  let a = seed;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 export function buildArenaPointCloud(): PointCloudSample[] {
   const rand = mulberry32(202627);
@@ -432,6 +388,54 @@ export function buildArenaPointCloud(): PointCloudSample[] {
 
 export const STATIC_POINT_CLOUD: PointCloudSample[] = buildArenaPointCloud();
 
+// Hidden Ground-Truth Occupancy Grid (0.25m cells)
+export function buildGroundTruthGrid(): Int8Array {
+  const grid = new Int8Array(SLAM_COLS * SLAM_ROWS);
+  grid.fill(CELL_FREE);
+  for (let r = 0; r < SLAM_ROWS; r++) {
+    for (let c = 0; c < SLAM_COLS; c++) {
+      const cx = (c + 0.5) * SLAM_CELL_SIZE;
+      const cy = (r + 0.5) * SLAM_CELL_SIZE;
+      if (isPointBlocked(cx, cy, 0.06)) {
+        grid[r * SLAM_COLS + c] = CELL_OCCUPIED;
+      }
+    }
+  }
+  return grid;
+}
+
+export const GROUND_TRUTH_GRID: Int8Array = buildGroundTruthGrid();
+
+export function createInitialSlamGrid(): Int8Array {
+  const grid = new Int8Array(SLAM_COLS * SLAM_ROWS);
+  grid.fill(CELL_UNKNOWN);
+  // Mark only the immediate Launch Area entry (x: 0..1m, y: 0..0.75m) as FREE
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 4; c++) {
+      const cx = (c + 0.5) * SLAM_CELL_SIZE;
+      const cy = (r + 0.5) * SLAM_CELL_SIZE;
+      if (!isPointBlocked(cx, cy, 0.06)) {
+        grid[r * SLAM_COLS + c] = CELL_FREE;
+      }
+    }
+  }
+  return grid;
+}
+
+export function worldToCell(x: number, y: number): { c: number; r: number } {
+  return {
+    c: clamp(Math.floor(x / SLAM_CELL_SIZE), 0, SLAM_COLS - 1),
+    r: clamp(Math.floor(y / SLAM_CELL_SIZE), 0, SLAM_ROWS - 1),
+  };
+}
+
+export function cellToWorld(c: number, r: number): { x: number; y: number } {
+  return {
+    x: (c + 0.5) * SLAM_CELL_SIZE,
+    y: (r + 0.5) * SLAM_CELL_SIZE,
+  };
+}
+
 export function isInsideLowTextureZone(x: number, y: number): LowTextureZone | null {
   for (const zone of LOW_TEXTURE_ZONES) {
     if (x >= zone.x && x <= zone.x + zone.w && y >= zone.y && y <= zone.y + zone.h) {
@@ -443,7 +447,10 @@ export function isInsideLowTextureZone(x: number, y: number): LowTextureZone | n
 
 export function isPointBlocked(x: number, y: number, margin = 0.22): boolean {
   if (x < margin || x > ARENA_WIDTH - margin || y < margin || y > ARENA_DEPTH - margin) {
-    return true;
+    // Allow Launch Area entrance at x in (0..1), y <= 0.25
+    if (!(x >= 0.15 && x <= 0.85 && y >= -0.95 && y <= 0.25)) {
+      return true;
+    }
   }
   for (const obs of ARENA_OBSTACLES) {
     if (

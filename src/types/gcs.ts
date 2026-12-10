@@ -15,6 +15,8 @@ export type VioStatus = 'LOCKED' | 'DEGRADED' | 'LOST';
 
 export type DataSourceMode = 'SIMULATION' | 'REPLAY' | 'LIVE';
 
+export type SimScenario = 'FULL_MISSION' | 'BATTERY_FAILSAFE';
+
 export type VisionFeedMode = 'RGB_AI' | 'STEREO_DEPTH' | 'VIO_IMU' | 'FLOW_TOF';
 
 export type MapViewMode = '2D' | '3D';

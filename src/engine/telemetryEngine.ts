@@ -2,17 +2,30 @@ import {
   ARENA_DEPTH,
   ARENA_WIDTH,
   CAMERA_HFOV_RAD,
+  CELL_OCCUPIED,
   DEDUP_RADIUS_M,
   DEFAULT_WAYPOINTS,
   GROUND_TRUTH_VICTIMS,
   HOME_POSITION,
   REPLAY_DURATION_SEC,
+  SLAM_COLS,
   clamp,
+  createInitialSlamGrid,
   formatWallTime,
   hasLineOfSight,
   isInsideLowTextureZone,
+  isPointBlocked,
   normalizeAngle,
+  worldToCell,
 } from '../data/arena';
+import {
+  castSlamScan,
+  computeAStarPath,
+  createCostmap,
+  findCandidateFrontiers,
+  type Point2D,
+  type ScanRay,
+} from './slamPlanner';
 import type {
   ComputeHealth,
   DetectedTarget,
@@ -25,6 +38,7 @@ import type {
   PerceptionTelemetry,
   PowerTelemetry,
   RailHealth,
+  SimScenario,
   TelemetrySnapshot,
   TrajectoryPoint,
   Waypoint,
@@ -40,6 +54,12 @@ export interface SimWorldState {
   simStartEpochMs: number;
   eventCounter: number;
   lastTargetCheckSec: number;
+  discoveredGrid: Int8Array;
+  costmapGrid: Uint8Array;
+  plannedPath: Point2D[];
+  scanRays: ScanRay[];
+  explorationComplete: boolean;
+  targetObserveTimers: Record<string, number>;
 }
 
 function isoAt(baseEpochMs: number, missionSec: number): string {
@@ -55,7 +75,8 @@ function buildPower(
   armState: TelemetrySnapshot['armState'],
   speed: number,
   climbing: number,
-  railSag: boolean
+  railSag: boolean,
+  scenario: SimScenario = 'FULL_MISSION'
 ): PowerTelemetry {
   const mahCapacity = 4200; // 6S1P Molicel P42A Li-ion
   const isSpinning = armState === 'ARMED';
@@ -65,7 +86,11 @@ function buildPower(
     : Math.sin(missionSec * 1.1) * 0.04;
   const packCurrent = Math.max(0.9, +(baseHoverCurrent + dynamicCurrent).toFixed(2));
 
-  const mahUsed = clamp(Math.round(missionSec * 4.45 + 14), 0, mahCapacity);
+  // In BATTERY_FAILSAFE demo mode, start at ~55% and drain steadily (~0.5%/s) so it crosses <=22% after 2+ survivors
+  const mahUsed =
+    scenario === 'BATTERY_FAILSAFE'
+      ? clamp(Math.round(1890 + missionSec * 22.0), 0, mahCapacity)
+      : clamp(Math.round(missionSec * 4.45 + 14), 0, mahCapacity);
   const remainingPct = clamp(+((1 - mahUsed / mahCapacity) * 100).toFixed(1), 0, 100);
 
   // Realistic 6S1P Li-ion open-circuit curve (4.18V -> 3.20V) minus IR sag
@@ -412,120 +437,20 @@ function buildPerception(
   };
 }
 
-export function createInitialSimState(startFresh = false): SimWorldState {
-  const baseEpochMs = Date.now() - (startFresh ? 0 : 28400);
-  const waypoints = DEFAULT_WAYPOINTS.map((wp) => ({
-    ...wp,
-    reached: startFresh ? false : wp.id <= 2,
-  }));
-
-  if (startFresh) {
-    const pose: TelemetrySnapshot['pose'] = {
-      x: HOME_POSITION.x,
-      y: HOME_POSITION.y,
-      z: 0.08,
-      rollDeg: 0,
-      pitchDeg: 0,
-      yawRad: Math.PI / 2,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      groundSpeed: 0,
-    };
-    const faults: FaultInjectionState = {
-      vioDropout: false,
-      thermalSpike: false,
-      railSag: false,
-      imuVibration: false,
-      oakdLinkDrop: false,
-    };
-    return {
-      telemetry: {
-        missionId: 'NIDAR 2026-27',
-        vehicleName: 'AirMouse',
-        teamName: 'Team Roxx Air Vehicles',
-        missionSec: 0,
-        armState: 'ARMED',
-        flightMode: 'AUTO',
-        navSource: 'VIO_PRIMARY',
-        activeWaypointId: 1,
-        guidedGoal: null,
-        links: {
-          companion: { id: 'companion', label: 'COMP', hardware: 'Radxa Rock 5B', protocol: 'ROS 2 / WS', connected: true, degraded: false, latencyMs: 11, rateHz: 50 },
-          fc: { id: 'fc', label: 'FC', hardware: 'Zerodrag Strix H7', protocol: 'MAVLink 2 (921600)', connected: true, degraded: false, latencyMs: 6, rateHz: 400 },
-          oakd: { id: 'oakd', label: 'OAK-D', hardware: 'Luxonis OAK-D Lite', protocol: 'USB3 / Myriad X', connected: true, degraded: false, latencyMs: 18, rateHz: 30 },
-        },
-        pose,
-        home: { ...HOME_POSITION },
-        distFromHomeM: 0,
-        pathLengthM: 0,
-        power: buildPower(0, 'ARMED', 0, 0, false),
-        perception: buildPerception(0, pose, false, faults, 0, null, 0, 0),
-        compute: buildCompute(0, false, false),
-        fc: buildFc(0, 'ARMED', 'VIO_PRIMARY', pose.z, 0, 0, false, 0, 0, 0),
-        alertBannerDismissed: false,
-      },
-      trajectory: [{ x: pose.x, y: pose.y, z: pose.z, t: 0, navSource: 'VIO_PRIMARY' }],
-      waypoints,
-      targets: [],
-      events: [
-        {
-          id: 'evt-1',
-          missionSec: 0,
-          wallTime: wallAt(baseEpochMs, 0),
-          severity: 'INFO',
-          source: 'MAVLINK',
-          message: 'Mission reset — Strix H7 armed in AUTO. Launching autonomous indoor SAR sweep.',
-        },
-        {
-          id: 'evt-2',
-          missionSec: 0,
-          wallTime: wallAt(baseEpochMs, 0),
-          severity: 'NAV',
-          source: 'EKF3',
-          message: 'EKF_SRC_SET=1 active (PRIMARY: OAK-D Lite VIO). Indoor compass fusion inhibited.',
-        },
-      ],
-      lastTrailStamp: 0,
-      simStartEpochMs: baseEpochMs,
-      eventCounter: 2,
-      lastTargetCheckSec: 0,
-    };
-  }
-
-  // Mid-sortie boot state at t = 18.4s inside the 15x15m NIDAR reference maze
-  const initialSec = 18.4;
-  const seedTrailCoords: Array<[number, number, number, number]> = [
-    [0.5, -0.7, 0.08, 0],
-    [0.5, -0.7, 1.22, 3.2],
-    [0.5, 0.5, 1.25, 5.4],
-    [1.8, 0.5, 1.25, 8.2],
-    [3.2, 0.5, 1.25, 11.4],
-    [4.5, 0.5, 1.25, 14.6],
-    [4.5, 1.35, 1.25, initialSec],
-  ];
-
-  const trajectory: TrajectoryPoint[] = seedTrailCoords.map(([x, y, z, t]) => ({
-    x,
-    y,
-    z,
-    t,
-    navSource: 'VIO_PRIMARY',
-  }));
-
+export function createInitialSimState(_startFresh = false, scenario: SimScenario = 'FULL_MISSION'): SimWorldState {
+  const baseEpochMs = Date.now();
   const pose: TelemetrySnapshot['pose'] = {
-    x: 4.5,
-    y: 1.35,
-    z: 1.25,
-    rollDeg: -0.8,
-    pitchDeg: 3.4,
+    x: HOME_POSITION.x,
+    y: HOME_POSITION.y,
+    z: 0.12,
+    rollDeg: 0,
+    pitchDeg: 0,
     yawRad: Math.PI / 2,
-    vx: 0.0,
-    vy: 0.68,
-    vz: 0.0,
-    groundSpeed: 0.68,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    groundSpeed: 0,
   };
-
   const faults: FaultInjectionState = {
     vioDropout: false,
     thermalSpike: false,
@@ -534,85 +459,20 @@ export function createInitialSimState(startFresh = false): SimWorldState {
     oakdLinkDrop: false,
   };
 
-  const t1 = GROUND_TRUTH_VICTIMS[0];
-  const targets: DetectedTarget[] = [
-    {
-      id: t1.id,
-      label: t1.label,
-      posture: t1.posture,
-      x: t1.x,
-      y: t1.y,
-      z: t1.z,
-      uncertaintyM: 0.09,
-      confidence: 0.94,
-      firstSeenSec: 15.8,
-      lastSeenSec: 17.6,
-      firstSeenIso: isoAt(baseEpochMs, 15.8),
-      lastSeenIso: isoAt(baseEpochMs, 17.6),
-      sightings: 3,
-      mergedDuplicates: 2,
-      dedupStatus: 'LOGGED',
-      roomLabel: t1.roomLabel,
-      distanceAtDetectM: 2.15,
-      bboxHint: { w: t1.widthM, h: t1.heightM },
-    },
-  ];
-
-  const events: MissionEvent[] = [
-    {
-      id: 'evt-5',
-      missionSec: 17.6,
-      wallTime: wallAt(baseEpochMs, 17.6),
-      severity: 'INFO',
-      source: 'ROS2',
-      message: 'Target S1 deduplicated (2 re-observations merged within 1.25m cluster) & verified.',
-    },
-    {
-      id: 'evt-4',
-      missionSec: 15.8,
-      wallTime: wallAt(baseEpochMs, 15.8),
-      severity: 'DETECT',
-      source: 'OAK-D',
-      message: 'NEW target S1 [PERSON · SUPINE] projected @ (2.35, 3.05, 0.34)m · conf 94%',
-    },
-    {
-      id: 'evt-3',
-      missionSec: 14.6,
-      wallTime: wallAt(baseEpochMs, 14.6),
-      severity: 'NAV',
-      source: 'ROS2',
-      message: 'Reached WP-2 (1m South Corridor). Turning north toward Room S1.',
-    },
-    {
-      id: 'evt-2',
-      missionSec: 5.4,
-      wallTime: wallAt(baseEpochMs, 5.4),
-      severity: 'NAV',
-      source: 'MAVLINK',
-      message: 'Entered 15×15m Reference Arena via Launch Area (AGL 1.25m ToF locked).',
-    },
-    {
-      id: 'evt-1',
-      missionSec: 0.0,
-      wallTime: wallAt(baseEpochMs, 0.0),
-      severity: 'INFO',
-      source: 'EKF3',
-      message: 'AirMouse armed at Launch Area · EKF_SRC_SET=1 (PRIMARY: OAK-D Lite VIO).',
-    },
-  ];
-
-  const distFromHomeM = +Math.hypot(pose.x - HOME_POSITION.x, pose.y - HOME_POSITION.y).toFixed(2);
+  const discoveredGrid = createInitialSlamGrid();
+  const costmapGrid = createCostmap();
+  const scanRays = castSlamScan(discoveredGrid, costmapGrid, pose.x, pose.y, pose.yawRad, true);
 
   return {
     telemetry: {
       missionId: 'NIDAR 2026-27',
       vehicleName: 'AirMouse',
       teamName: 'Team Roxx Air Vehicles',
-      missionSec: initialSec,
+      missionSec: 0,
       armState: 'ARMED',
       flightMode: 'AUTO',
       navSource: 'VIO_PRIMARY',
-      activeWaypointId: 3,
+      activeWaypointId: null,
       guidedGoal: null,
       links: {
         companion: { id: 'companion', label: 'COMP', hardware: 'Radxa Rock 5B', protocol: 'ROS 2 / WS', connected: true, degraded: false, latencyMs: 11, rateHz: 50 },
@@ -621,22 +481,45 @@ export function createInitialSimState(startFresh = false): SimWorldState {
       },
       pose,
       home: { ...HOME_POSITION },
-      distFromHomeM,
-      pathLengthM: 6.18,
-      power: buildPower(initialSec, 'ARMED', pose.groundSpeed, 0, false),
-      perception: buildPerception(initialSec, pose, false, faults, 1, 12.1, 0, 0.05),
-      compute: buildCompute(initialSec, false, false),
-      fc: buildFc(initialSec, 'ARMED', 'VIO_PRIMARY', pose.z, pose.groundSpeed, 0, false, 0, 0, 0),
+      distFromHomeM: 0,
+      pathLengthM: 0,
+      power: buildPower(0, 'ARMED', 0, 0, false, scenario),
+      perception: buildPerception(0, pose, false, faults, 0, null, 0, 0),
+      compute: buildCompute(0, false, false),
+      fc: buildFc(0, 'ARMED', 'VIO_PRIMARY', pose.z, 0, 0, false, 0, 0, 0),
       alertBannerDismissed: false,
     },
-    trajectory,
-    waypoints,
-    targets,
-    events,
-    lastTrailStamp: initialSec,
+    trajectory: [{ x: pose.x, y: pose.y, z: pose.z, t: 0, navSource: 'VIO_PRIMARY' }],
+    waypoints: [],
+    targets: [],
+    events: [
+      {
+        id: 'evt-2',
+        missionSec: 0,
+        wallTime: wallAt(baseEpochMs, 0),
+        severity: 'NAV',
+        source: 'ROS2',
+        message: 'Frontier SLAM Explorer initialized — occupancy grid unknown outside Launch Area.',
+      },
+      {
+        id: 'evt-1',
+        missionSec: 0,
+        wallTime: wallAt(baseEpochMs, 0),
+        severity: 'INFO',
+        source: 'EKF3',
+        message: 'AirMouse armed at Launch Area · EKF_SRC_SET=1 (PRIMARY: OAK-D Lite VIO).',
+      },
+    ],
+    lastTrailStamp: 0,
     simStartEpochMs: baseEpochMs,
-    eventCounter: 7,
-    lastTargetCheckSec: initialSec,
+    eventCounter: 2,
+    lastTargetCheckSec: 0,
+    discoveredGrid,
+    costmapGrid,
+    plannedPath: [{ x: 0.5, y: 0.5 }],
+    scanRays,
+    explorationComplete: false,
+    targetObserveTimers: {},
   };
 }
 
@@ -667,7 +550,8 @@ export function pushEvent(
 export function stepSimulation(
   state: SimWorldState,
   dtRaw: number,
-  faults: FaultInjectionState
+  faults: FaultInjectionState,
+  scenario: SimScenario = 'FULL_MISSION'
 ): SimWorldState {
   const dt = clamp(dtRaw, 0.01, 0.25);
   const prev = state.telemetry;
@@ -678,18 +562,74 @@ export function stepSimulation(
   let activeWaypointId = prev.activeWaypointId;
   let guidedGoal = prev.guidedGoal;
   let armState = prev.armState;
-  const flightMode = prev.flightMode;
+  let flightMode = prev.flightMode;
 
   let { x, y, z, yawRad, vx, vy, vz, rollDeg, pitchDeg } = prev.pose;
   let pathLengthM = prev.pathLengthM;
+  const discoveredGrid = state.discoveredGrid;
+  const costmapGrid = state.costmapGrid;
+  let plannedPath = [...state.plannedPath];
+  let explorationComplete = state.explorationComplete;
+
+  // 1. Cast onboard OAK-D Lite / local safety rays to dynamically build occupancy grid & costmap
+  const scanRays = castSlamScan(
+    discoveredGrid,
+    costmapGrid,
+    x,
+    y,
+    yawRad,
+    !faults.oakdLinkDrop
+  );
+
+  // Low-battery failsafe RTL & All-6-survivors mission completion RTL
+  const confirmedCount = state.targets.filter((t) => t.dedupStatus === 'LOGGED').length;
+  const lowBattery =
+    scenario === 'BATTERY_FAILSAFE'
+      ? confirmedCount >= 2 && (prev.power.remainingPct <= 22 || prev.power.packVoltage <= 20.4)
+      : prev.power.remainingPct <= 22 || prev.power.packVoltage <= 20.4;
+  if (armState === 'ARMED' && flightMode !== 'RTL' && flightMode !== 'LAND') {
+    if (lowBattery) {
+      flightMode = 'RTL';
+      explorationComplete = true;
+      const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, 0.5, 0.5);
+      plannedPath = [...rtlPath, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+      const res = pushEvent(
+        events,
+        eventCounter,
+        state.simStartEpochMs,
+        missionSec,
+        'WARN',
+        'SAFETY',
+        `LOW BATTERY FAILSAFE (${prev.power.remainingPct.toFixed(0)}% / ${prev.power.packVoltage.toFixed(1)}V) — Returning to Launch Area.`
+      );
+      events = res.events;
+      eventCounter = res.counter;
+    } else if (flightMode === 'AUTO' && !explorationComplete && confirmedCount >= GROUND_TRUTH_VICTIMS.length) {
+      flightMode = 'RTL';
+      explorationComplete = true;
+      const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, 0.5, 0.5);
+      plannedPath = [...rtlPath, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+      const res = pushEvent(
+        events,
+        eventCounter,
+        state.simStartEpochMs,
+        missionSec,
+        'NAV',
+        'ROS2',
+        `All ${GROUND_TRUTH_VICTIMS.length} survivors located & confirmed — mission complete! Returning to Launch Area.`
+      );
+      events = res.events;
+      eventCounter = res.counter;
+    }
+  }
 
   if (armState === 'KILLED') {
     vx *= 0.85;
     vy *= 0.85;
     vz = z > 0.08 ? -3.4 : 0;
     z = Math.max(0.08, z + vz * dt);
-    x = clamp(x + vx * dt, 0.6, ARENA_WIDTH - 0.6);
-    y = clamp(y + vy * dt, 0.6, ARENA_DEPTH - 0.6);
+    x = clamp(x + vx * dt, 0.35, ARENA_WIDTH - 0.35);
+    y = clamp(y + vy * dt, -0.85, ARENA_DEPTH - 0.35);
     rollDeg = z > 0.08 ? rollDeg + 25 * dt : 8;
     pitchDeg = z > 0.08 ? pitchDeg - 18 * dt : -4;
   } else if (armState === 'DISARMED') {
@@ -702,24 +642,108 @@ export function stepSimulation(
   } else {
     // Active ARMED kinematics based on ArduPilot flight mode
     let targetPt: { x: number; y: number; z: number } | null = null;
-    let cruiseSpeed = 0.88;
+    let cruiseSpeed = 0.92;
 
     if (flightMode === 'AUTO') {
-      const wp = waypoints.find((w) => w.id === activeWaypointId) ?? waypoints[0];
-      targetPt = wp;
-      cruiseSpeed = wp.action === 'CORRIDOR' ? 0.68 : 0.92;
+      // Initial entry from Launch Area into (0.5, 0.5)
+      if (y < 0.28 && !explorationComplete) {
+        targetPt = { x: 0.5, y: 0.5, z: 1.25 };
+        cruiseSpeed = 0.78;
+      } else {
+        // Check if current A* path is blocked by a newly discovered OCCUPIED cell
+        const pathBlocked = plannedPath.some((pt) => {
+          const cell = worldToCell(pt.x, pt.y);
+          return discoveredGrid[cell.r * SLAM_COLS + cell.c] === CELL_OCCUPIED;
+        });
+        if (pathBlocked) {
+          plannedPath = [];
+        }
+
+        // Replan using Frontier Exploration + A* when path is empty
+        if (plannedPath.length === 0 && !explorationComplete) {
+          const candidates = findCandidateFrontiers(discoveredGrid, costmapGrid, x, y, yawRad);
+          for (const cand of candidates) {
+            const goalW = { x: (cand.c + 0.5) * 0.25, y: (cand.r + 0.5) * 0.25 };
+            const path = computeAStarPath(discoveredGrid, costmapGrid, x, y, goalW.x, goalW.y);
+            if (path.length > 0) {
+              plannedPath = path;
+              break;
+            }
+          }
+          if (plannedPath.length === 0) {
+            explorationComplete = true;
+            flightMode = 'RTL';
+            const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, 0.5, 0.5);
+            plannedPath = [...rtlPath, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+            const res = pushEvent(
+              events,
+              eventCounter,
+              state.simStartEpochMs,
+              missionSec,
+              'NAV',
+              'ROS2',
+              'All reachable frontiers explored — A* RTL planned back to Launch Area.'
+            );
+            events = res.events;
+            eventCounter = res.counter;
+          }
+        }
+
+        if (plannedPath.length > 0) {
+          const nextPt = plannedPath[0];
+          if (Math.hypot(nextPt.x - x, nextPt.y - y) < 0.26) {
+            plannedPath = plannedPath.slice(1);
+          }
+          if (plannedPath.length > 0) {
+            targetPt = { x: plannedPath[0].x, y: plannedPath[0].y, z: 1.25 };
+            cruiseSpeed = 0.94;
+          } else if (explorationComplete && Math.hypot(HOME_POSITION.x - x, HOME_POSITION.y - y) < 0.35) {
+            armState = 'DISARMED';
+            const res = pushEvent(
+              events,
+              eventCounter,
+              state.simStartEpochMs,
+              missionSec,
+              'NAV',
+              'MAVLINK',
+              'Autonomous SLAM sweep complete — landed at Launch Area & disarmed.'
+            );
+            events = res.events;
+            eventCounter = res.counter;
+          }
+        }
+      }
     } else if (flightMode === 'GUIDED' && guidedGoal) {
       targetPt = guidedGoal;
       cruiseSpeed = 1.05;
     } else if (flightMode === 'RTL') {
-      targetPt = { x: HOME_POSITION.x, y: HOME_POSITION.y, z: 1.5 };
+      if (plannedPath.length === 0) {
+        const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, 0.5, 0.5);
+        if (rtlPath.length > 0) {
+          plannedPath = [...rtlPath, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+        } else {
+          // Breadcrumb fallback: retrace flown trajectory back to Launch Area
+          const reversed = [...state.trajectory]
+            .reverse()
+            .filter((_, idx) => idx % 2 === 0)
+            .map((pt) => ({ x: pt.x, y: pt.y }));
+          plannedPath = [...reversed, { x: 0.5, y: 0.5 }, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+        }
+      }
+      if (plannedPath.length > 0) {
+        const nextPt = plannedPath[0];
+        if (Math.hypot(nextPt.x - x, nextPt.y - y) < 0.26 && plannedPath.length > 1) {
+          plannedPath = plannedPath.slice(1);
+        }
+        targetPt = { x: plannedPath[0].x, y: plannedPath[0].y, z: 1.25 };
+      }
       cruiseSpeed = 1.05;
       const distHome = Math.hypot(HOME_POSITION.x - x, HOME_POSITION.y - y);
       if (distHome < 0.35) {
         targetPt = { x: HOME_POSITION.x, y: HOME_POSITION.y, z: 0.08 };
         if (z <= 0.14) {
           armState = 'DISARMED';
-          const res = pushEvent(events, eventCounter, state.simStartEpochMs, missionSec, 'NAV', 'MAVLINK', 'RTL touchdown at Home pad H — motors automatically disarmed.');
+          const res = pushEvent(events, eventCounter, state.simStartEpochMs, missionSec, 'NAV', 'MAVLINK', 'RTL touchdown at Launch Area — motors automatically disarmed.');
           events = res.events;
           eventCounter = res.counter;
         }
@@ -729,21 +753,24 @@ export function stepSimulation(
       vy *= 0.82;
       vz = -0.45;
       z = Math.max(0.08, z + vz * dt);
-        if (z <= 0.1) {
-          armState = 'DISARMED';
-          const res = pushEvent(events, eventCounter, state.simStartEpochMs, missionSec, 'WARN', 'SAFETY', 'Touchdown confirmed by downward ToF (0.08m) — Strix H7 disarmed.');
-          events = res.events;
-          eventCounter = res.counter;
-        }
+      if (z <= 0.1) {
+        armState = 'DISARMED';
+        const res = pushEvent(events, eventCounter, state.simStartEpochMs, missionSec, 'WARN', 'SAFETY', 'Touchdown confirmed by downward ToF (0.08m) — Strix H7 disarmed.');
+        events = res.events;
+        eventCounter = res.counter;
+      }
     } else {
-      // LOITER / POSHOLD / ALT_HOLD hover with gentle micro-stationkeeping jitter
-      const hoverJitter = prev.navSource === 'FLOW_TOF_FALLBACK' ? 0.045 : 0.015;
+      const hoverJitter = prev.navSource === 'FLOW_TOF_FALLBACK' ? 0.035 : 0.012;
       vx = Math.sin(missionSec * 1.4) * hoverJitter;
       vy = Math.cos(missionSec * 1.1) * hoverJitter;
       vz = Math.sin(missionSec * 1.9) * 0.02;
-      z = clamp(z + vz * dt, 0.35, 2.75);
-      x = clamp(x + vx * dt, 0.65, ARENA_WIDTH - 0.65);
-      y = clamp(y + vy * dt, 0.65, ARENA_DEPTH - 0.65);
+      z = clamp(z + vz * dt, 0.35, 2.35);
+      const nx = clamp(x + vx * dt, 0.35, ARENA_WIDTH - 0.35);
+      const ny = clamp(y + vy * dt, -0.85, ARENA_DEPTH - 0.35);
+      if (!isPointBlocked(nx, ny, 0.18)) {
+        x = nx;
+        y = ny;
+      }
       rollDeg = Math.sin(missionSec * 1.3) * 0.9;
       pitchDeg = Math.cos(missionSec * 1.1) * 0.9;
     }
@@ -754,29 +781,7 @@ export function stepSimulation(
       const dz = targetPt.z - z;
       const dist2d = Math.hypot(dx, dy);
 
-      if (flightMode === 'AUTO' && dist2d < 0.32 && Math.abs(dz) < 0.22) {
-        const reachedId = activeWaypointId ?? 1;
-        const nextId = reachedId >= waypoints.length ? 2 : reachedId + 1;
-        waypoints = waypoints.map((w) =>
-          w.id === reachedId
-            ? { ...w, reached: true }
-            : reachedId === waypoints.length && w.id >= 2
-              ? { ...w, reached: false }
-              : w
-        );
-        activeWaypointId = nextId;
-        const res = pushEvent(
-          events,
-          eventCounter,
-          state.simStartEpochMs,
-          missionSec,
-          'NAV',
-          'ROS2',
-          `Reached WP-${reachedId}. Navigating autonomously to WP-${nextId}.`
-        );
-        events = res.events;
-        eventCounter = res.counter;
-      } else if (flightMode === 'GUIDED' && dist2d < 0.25 && Math.abs(dz) < 0.2) {
+      if (flightMode === 'GUIDED' && dist2d < 0.25 && Math.abs(dz) < 0.2) {
         guidedGoal = null;
         vx = 0;
         vy = 0;
@@ -794,32 +799,52 @@ export function stepSimulation(
         eventCounter = res.counter;
       } else {
         const speedFactor = prev.navSource === 'FLOW_TOF_FALLBACK' ? 0.72 : 1.0;
-        const desiredSpeed = Math.min(cruiseSpeed * speedFactor, Math.max(0.22, dist2d * 1.15));
-        const desiredVx = dist2d > 0.04 ? (dx / dist2d) * desiredSpeed : 0;
-        const desiredVy = dist2d > 0.04 ? (dy / dist2d) * desiredSpeed : 0;
-        const desiredVz = clamp(dz * 1.25, -0.55, 0.55);
+        const desiredSpeed = Math.min(cruiseSpeed * speedFactor, Math.max(0.24, dist2d * 1.4));
+        const desiredVx = dist2d > 0.03 ? (dx / dist2d) * desiredSpeed : 0;
+        const desiredVy = dist2d > 0.03 ? (dy / dist2d) * desiredSpeed : 0;
+        const desiredVz = clamp(dz * 1.4, -0.55, 0.55);
 
-        const blend = Math.min(1, dt * 3.4);
+        const blend = Math.min(1, dt * 4.5);
         vx += (desiredVx - vx) * blend;
         vy += (desiredVy - vy) * blend;
         vz += (desiredVz - vz) * blend;
 
         const stepX = vx * dt;
         const stepY = vy * dt;
-        x = clamp(x + stepX, 0.35, ARENA_WIDTH - 0.35);
-        y = clamp(y + stepY, -0.85, ARENA_DEPTH - 0.35);
-        z = clamp(z + vz * dt, 0.08, 2.35);
-        pathLengthM += Math.hypot(stepX, stepY);
+        const candX = clamp(x + stepX, 0.35, ARENA_WIDTH - 0.35);
+        const candY = clamp(y + stepY, -0.85, ARENA_DEPTH - 0.35);
 
-        if (dist2d > 0.2) {
-          // Subtle oscillating yaw search sweep around path heading
-          const sweep = flightMode === 'AUTO' ? Math.sin(missionSec * 0.75) * 0.26 : 0;
-          const desiredYaw = Math.atan2(dy, dx) + sweep;
+        // Hard collision guard against ground-truth walls (nudge toward 1m cell center if grazing)
+        if (!isPointBlocked(candX, candY, 0.14)) {
+          x = candX;
+          y = candY;
+          pathLengthM += Math.hypot(stepX, stepY);
+        } else {
+          if (!isPointBlocked(candX, y, 0.14)) {
+            x = candX;
+            pathLengthM += Math.abs(stepX);
+          } else if (!isPointBlocked(x, candY, 0.14)) {
+            y = candY;
+            pathLengthM += Math.abs(stepY);
+          } else {
+            const cx = Math.floor(x) + 0.5;
+            const cy = Math.floor(y) + 0.5;
+            x += (cx - x) * Math.min(1, dt * 4);
+            y += (cy - y) * Math.min(1, dt * 4);
+            vx = 0;
+            vy = 0;
+            plannedPath = [];
+          }
+        }
+        z = clamp(z + vz * dt, 0.08, 2.35);
+
+        if (dist2d > 0.12) {
+          const desiredYaw = Math.atan2(dy, dx);
           const diff = normalizeAngle(desiredYaw - yawRad);
-          yawRad = normalizeAngle(yawRad + diff * Math.min(1, dt * 2.5));
+          yawRad = normalizeAngle(yawRad + diff * Math.min(1, dt * 4.2));
         }
         pitchDeg = clamp(Math.hypot(vx, vy) * 5.2, 0, 12);
-        rollDeg = clamp(Math.sin(missionSec * 1.8) * 1.8, -8, 8);
+        rollDeg = clamp(Math.sin(missionSec * 1.8) * 1.6, -8, 8);
       }
     }
   }
@@ -906,32 +931,33 @@ export function stepSimulation(
     lastTrailStamp = missionSec;
   }
 
-  // Automatic stereo depth + YOLO target detection with spatial deduplication
+  // Dynamic line-of-sight target discovery (within 3.5m & 120° FOV): Pending -> Confirmed after 1.5s
   let targets = state.targets;
-  let lastTargetCheckSec = state.lastTargetCheckSec;
-  if (!faults.oakdLinkDrop && !lowLuxZone && missionSec - lastTargetCheckSec >= 0.9) {
-    lastTargetCheckSec = missionSec;
+  const targetObserveTimers = { ...state.targetObserveTimers };
+  const lastTargetCheckSec = state.lastTargetCheckSec;
+  if (!faults.oakdLinkDrop && !lowLuxZone) {
     for (const v of GROUND_TRUTH_VICTIMS) {
       const dx = v.x - pose.x;
       const dy = v.y - pose.y;
       const dist = Math.hypot(dx, dy);
-      if (dist > 5.4 || dist < 0.6) continue;
+      if (dist > 3.5 || dist < 0.35) continue;
       const bearing = Math.atan2(dy, dx);
       const relAngle = Math.abs(normalizeAngle(bearing - pose.yawRad));
-      if (relAngle > CAMERA_HFOV_RAD * 0.56) continue;
+      if (relAngle > CAMERA_HFOV_RAD * 0.52) continue;
       if (!hasLineOfSight(pose.x, pose.y, v.x, v.y)) continue;
 
+      targetObserveTimers[v.id] = (targetObserveTimers[v.id] ?? 0) + dt;
       const existingIdx = targets.findIndex((t) => Math.hypot(t.x - v.x, t.y - v.y) <= DEDUP_RADIUS_M);
       if (existingIdx === -1) {
-        const conf = +clamp(v.baseConfidence - dist * 0.012 + Math.sin(missionSec) * 0.02, 0.72, 0.98).toFixed(2);
+        const conf = +clamp(v.baseConfidence - dist * 0.012, 0.74, 0.98).toFixed(2);
         const created: DetectedTarget = {
           id: v.id,
           label: v.label,
           posture: v.posture,
-          x: +(v.x + Math.sin(missionSec * 2) * 0.05).toFixed(2),
-          y: +(v.y + Math.cos(missionSec * 2) * 0.05).toFixed(2),
+          x: +(v.x + Math.sin(missionSec * 2) * 0.04).toFixed(2),
+          y: +(v.y + Math.cos(missionSec * 2) * 0.04).toFixed(2),
           z: v.z,
-          uncertaintyM: +(0.08 + dist * 0.028).toFixed(2),
+          uncertaintyM: +(0.09 + dist * 0.025).toFixed(2),
           confidence: conf,
           firstSeenSec: missionSec,
           lastSeenSec: missionSec,
@@ -952,24 +978,23 @@ export function stepSimulation(
           missionSec,
           'DETECT',
           'OAK-D',
-          `NEW target ${created.id} [PERSON · ${created.posture}] projected @ (${created.x.toFixed(2)}, ${created.y.toFixed(2)}, ${created.z.toFixed(2)})m · conf ${Math.round(conf * 100)}%`
+          `Pending target ${created.id} [PERSON · ${created.posture}] @ (${created.x.toFixed(2)}, ${created.y.toFixed(2)})m · observing...`
         );
         events = res.events;
         eventCounter = res.counter;
       } else {
         const existing = targets[existingIdx];
-        if (missionSec - existing.lastSeenSec >= 4.2) {
-          const updated: DetectedTarget = {
+        if (existing.dedupStatus === 'NEW' && targetObserveTimers[v.id] >= 1.5) {
+          const confirmed: DetectedTarget = {
             ...existing,
             sightings: existing.sightings + 1,
             mergedDuplicates: existing.mergedDuplicates + 1,
             lastSeenSec: missionSec,
             lastSeenIso: isoAt(state.simStartEpochMs, missionSec),
-            uncertaintyM: +Math.max(0.05, existing.uncertaintyM - 0.015).toFixed(2),
-            confidence: +Math.max(existing.confidence, v.baseConfidence).toFixed(2),
-            dedupStatus: existing.dedupStatus === 'LOGGED' ? 'LOGGED' : 'MERGED',
+            uncertaintyM: +Math.max(0.05, existing.uncertaintyM - 0.03).toFixed(2),
+            dedupStatus: 'LOGGED',
           };
-          targets = targets.map((t, i) => (i === existingIdx ? updated : t));
+          targets = targets.map((t, i) => (i === existingIdx ? confirmed : t));
           const res = pushEvent(
             events,
             eventCounter,
@@ -977,7 +1002,7 @@ export function stepSimulation(
             missionSec,
             'INFO',
             'ROS2',
-            `Deduplicated re-sighting of ${existing.id} (Δ < ${DEDUP_RADIUS_M}m) — total sightings ×${updated.sightings}.`
+            `Confirmed target ${existing.id} after ${targetObserveTimers[v.id].toFixed(1)}s observation & spatial deduplication.`
           );
           events = res.events;
           eventCounter = res.counter;
@@ -996,7 +1021,7 @@ export function stepSimulation(
     fallbackElapsedSec,
     accumulatedDriftM
   );
-  const power = buildPower(missionSec, armState, groundSpeed, vz, faults.railSag);
+  const power = buildPower(missionSec, armState, groundSpeed, vz, faults.railSag, scenario);
   const compute = buildCompute(missionSec, faults.thermalSpike, faults.oakdLinkDrop);
   const fc = buildFc(
     missionSec,
@@ -1056,6 +1081,12 @@ export function stepSimulation(
     simStartEpochMs: state.simStartEpochMs,
     eventCounter,
     lastTargetCheckSec,
+    discoveredGrid,
+    costmapGrid,
+    plannedPath,
+    scanRays,
+    explorationComplete,
+    targetObserveTimers,
   };
 }
 
@@ -1207,6 +1238,13 @@ export function sampleReplayState(secRaw: number, faults: FaultInjectionState): 
   const armState: TelemetrySnapshot['armState'] = sec < 0.2 ? 'DISARMED' : 'ARMED';
   const perception = buildPerception(sec, pose, inCorridor, faults, loopClosures, lastLoop, fallbackElapsed, drift);
 
+  const discoveredGrid = createInitialSlamGrid();
+  const costmapGrid = createCostmap();
+  let scanRays: ScanRay[] = [];
+  for (const pt of trajectory) {
+    scanRays = castSlamScan(discoveredGrid, costmapGrid, pt.x, pt.y, pose.yawRad, !faults.oakdLinkDrop);
+  }
+
   return {
     telemetry: {
       missionId: 'NIDAR 2026-27',
@@ -1241,5 +1279,11 @@ export function sampleReplayState(secRaw: number, faults: FaultInjectionState): 
     simStartEpochMs: REPLAY_EPOCH,
     eventCounter: events.length,
     lastTargetCheckSec: sec,
+    discoveredGrid,
+    costmapGrid,
+    plannedPath: [],
+    scanRays,
+    explorationComplete: sec >= 102,
+    targetObserveTimers: {},
   };
 }

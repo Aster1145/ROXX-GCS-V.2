@@ -23,6 +23,7 @@ import type {
   LiveBridgeConfig,
   MapViewMode,
   SafetyActionType,
+  SimScenario,
   VisionFeedMode,
 } from './types/gcs';
 import { exportMissionJson, exportTargetsCsv } from './utils/exportSnapshot';
@@ -55,7 +56,10 @@ interface ToastNotice {
 export function App() {
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('OVERVIEW');
   const [dataSource, setDataSource] = useState<DataSourceMode>('SIMULATION');
-  const [simState, setSimState] = useState<SimWorldState>(() => createInitialSimState(false));
+  const [simScenario, setSimScenario] = useState<SimScenario>('FULL_MISSION');
+  const simScenarioRef = useRef(simScenario);
+  simScenarioRef.current = simScenario;
+  const [simState, setSimState] = useState<SimWorldState>(() => createInitialSimState(false, 'FULL_MISSION'));
   const [simPaused, setSimPaused] = useState(false);
 
   const [replaySec, setReplaySec] = useState(33);
@@ -119,7 +123,7 @@ export function App() {
         const now = performance.now();
         const dt = (now - last) / 1000;
         last = now;
-        setSimState((prev) => stepSimulation(prev, dt, faultsRef.current));
+        setSimState((prev) => stepSimulation(prev, dt, faultsRef.current, simScenarioRef.current));
       }, 100);
       return () => window.clearInterval(id);
     }
@@ -337,16 +341,29 @@ export function App() {
   const handleConnectNativeLink = useCallback(
     async (cfg: {
       mode: 'serial' | 'udp' | 'simulation';
+      simScenario?: SimScenario;
       port?: string;
       baud?: number;
       udpAddress?: string;
       radxaUrl?: string;
     }) => {
       if (cfg.mode === 'simulation') {
+        const nextScenario = cfg.simScenario ?? simScenarioRef.current;
         bridgeClientRef.current?.disconnect();
         setLiveBridge((prev) => ({ ...prev, status: 'DISCONNECTED', rxHz: 0, lastError: null }));
+        setSimScenario(nextScenario);
         setDataSource('SIMULATION');
-        showToast('Switched to internal simulation mode', 'info');
+        setFaults(DEFAULT_FAULTS);
+        setSelectedTargetId(null);
+        setSimPaused(false);
+        setTelemetryHistory([]);
+        setSimState(createInitialSimState(true, nextScenario));
+        showToast(
+          nextScenario === 'BATTERY_FAILSAFE'
+            ? 'Started Battery Failsafe Demo (~50% RTL)'
+            : 'Started Full Mission Simulation (All 6 Survivors)',
+          nextScenario === 'BATTERY_FAILSAFE' ? 'warn' : 'info'
+        );
         return;
       }
 
@@ -434,6 +451,8 @@ export function App() {
         );
         return {
           ...prev,
+          plannedPath: mode === 'RTL' || mode === 'AUTO' ? [] : prev.plannedPath,
+          explorationComplete: mode === 'RTL' ? true : mode === 'AUTO' ? false : prev.explorationComplete,
           events: res.events,
           eventCounter: res.counter,
           telemetry: {
@@ -788,8 +807,8 @@ export function App() {
     setSelectedTargetId(null);
     setSimPaused(false);
     setTelemetryHistory([]);
-    setSimState(createInitialSimState(true));
-    showToast('Sortie reset — launching from Home pad H', 'info');
+    setSimState(createInitialSimState(true, simScenarioRef.current));
+    showToast('Sortie reset — launching from Launch Area', 'info');
   }, [showToast]);
 
   const handleExportJson = useCallback(async () => {
@@ -875,6 +894,7 @@ export function App() {
         pendingTargetCount={pendingTargetCount}
         newTargetCount={newTargetCount}
         dataSource={dataSource}
+        simScenario={simScenario}
         liveBridge={liveBridge}
         manualVioFault={faults.vioDropout || faults.oakdLinkDrop}
         onTabChange={handleWorkspaceTabChange}
@@ -928,6 +948,10 @@ export function App() {
               trajectory={activeWorld.trajectory}
               waypoints={activeWorld.waypoints}
               targets={activeWorld.targets}
+              discoveredGrid={activeWorld.discoveredGrid}
+              costmapGrid={activeWorld.costmapGrid}
+              plannedPath={activeWorld.plannedPath}
+              scanRays={activeWorld.scanRays}
               viewMode={mapView}
               selectedTargetId={selectedTargetId}
               showCostmap={showCostmap}

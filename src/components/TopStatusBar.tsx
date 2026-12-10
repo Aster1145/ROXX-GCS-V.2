@@ -27,6 +27,7 @@ import type {
   LiveBridgeConfig,
   RailHealth,
   SafetyActionType,
+  SimScenario,
   TelemetrySnapshot,
 } from '../types/gcs';
 
@@ -39,6 +40,7 @@ interface TopStatusBarProps {
   pendingTargetCount: number;
   newTargetCount: number;
   dataSource: DataSourceMode;
+  simScenario: SimScenario;
   liveBridge: LiveBridgeConfig;
   manualVioFault: boolean;
   onTabChange: (tab: WorkspaceTab) => void;
@@ -48,6 +50,7 @@ interface TopStatusBarProps {
   onOpenBridgeModal: () => void;
   onConnectNativeLink: (config: {
     mode: 'serial' | 'udp' | 'simulation';
+    simScenario?: SimScenario;
     port?: string;
     baud?: number;
     udpAddress?: string;
@@ -70,6 +73,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   pendingTargetCount,
   newTargetCount,
   dataSource,
+  simScenario,
   liveBridge,
   manualVioFault,
   onTabChange,
@@ -84,6 +88,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   const [powerOpen, setPowerOpen] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkMode, setLinkMode] = useState<'simulation' | 'serial' | 'udp'>('simulation');
+  const [draftScenario, setDraftScenario] = useState<SimScenario>(simScenario);
   const [serialPorts, setSerialPorts] = useState<SerialPortEntry[]>([]);
   const [selectedPort, setSelectedPort] = useState('');
   const [baud, setBaud] = useState(57600);
@@ -150,7 +155,9 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
         : 'Bridge Offline'
       : dataSource === 'REPLAY'
         ? 'MCAP Replay'
-        : 'Sim Connected';
+        : simScenario === 'BATTERY_FAILSAFE'
+          ? 'Sim · Batt Failsafe'
+          : 'Sim · Full Mission';
 
   return (
     <header className="shrink-0 z-30 select-none">
@@ -286,6 +293,44 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
                   ))}
                 </div>
 
+                {linkMode === 'simulation' && (
+                  <div className="space-y-1.5">
+                    <span className="block text-[10.5px] text-[#8c929c]">
+                      Simulation Scenario
+                    </span>
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setDraftScenario('FULL_MISSION')}
+                        className={`w-full text-left rounded-lg px-2.5 py-2 border transition-colors ${
+                          draftScenario === 'FULL_MISSION'
+                            ? 'border-[#8fa8e8]/70 bg-[#8fa8e8]/12 text-white'
+                            : 'border-white/[0.07] bg-[#121316] text-[#9ba1ab] hover:text-white'
+                        }`}
+                      >
+                        <div className="font-medium text-[11px]">Full Mission (All 6 Survivors)</div>
+                        <div className="text-[9.5px] opacity-75">
+                          Locates S1–S6 via Frontier SLAM + returns to Launch Area
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDraftScenario('BATTERY_FAILSAFE')}
+                        className={`w-full text-left rounded-lg px-2.5 py-2 border transition-colors ${
+                          draftScenario === 'BATTERY_FAILSAFE'
+                            ? 'border-amber-400/70 bg-amber-500/12 text-amber-100'
+                            : 'border-white/[0.07] bg-[#121316] text-[#9ba1ab] hover:text-white'
+                        }`}
+                      >
+                        <div className="font-medium text-[11px]">Battery Failsafe Demo (~50% RTL)</div>
+                        <div className="text-[9.5px] opacity-75">
+                          Drains to &le;22% mid-sortie, triggers Low-Batt RTL &amp; lands
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {linkMode === 'serial' && (
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
@@ -375,6 +420,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
                     onClick={() => {
                       onConnectNativeLink({
                         mode: linkMode,
+                        simScenario: draftScenario,
                         port: selectedPort || undefined,
                         baud,
                         udpAddress,
