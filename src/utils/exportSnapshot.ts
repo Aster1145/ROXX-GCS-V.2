@@ -1,16 +1,43 @@
 import type { DetectedTarget, MissionEvent, TelemetrySnapshot } from '../types/gcs';
 import { formatMissionTime } from '../data/arena';
 
-function triggerDownload(filename: string, content: string, mimeType: string) {
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+async function saveOutputFile(
+  defaultFilename: string,
+  content: string,
+  mimeType: string,
+  extLabel: string,
+  extensions: string[]
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    try {
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const { writeTextFile } = await import('@tauri-apps/plugin-fs');
+      const selectedPath = await save({
+        defaultPath: defaultFilename,
+        filters: [{ name: extLabel, extensions }],
+      });
+      if (!selectedPath) return null;
+      await writeTextFile(selectedPath, content);
+      return selectedPath.split(/[/\\]/).pop() ?? defaultFilename;
+    } catch (err) {
+      console.warn('Tauri native save failed, falling back to browser download:', err);
+    }
+  }
+
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = filename;
+  anchor.download = defaultFilename;
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return defaultFilename;
 }
 
 function stampForFile(): string {
@@ -18,11 +45,11 @@ function stampForFile(): string {
   return now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
 }
 
-export function exportMissionJson(
+export async function exportMissionJson(
   telemetry: TelemetrySnapshot,
   targets: DetectedTarget[],
   events: MissionEvent[]
-): string {
+): Promise<string | null> {
   const payload = {
     schema: 'airmouse.gcs.snapshot/v1',
     exportedAt: new Date().toISOString(),
@@ -47,6 +74,8 @@ export function exportMissionJson(
     poseSnapshot: telemetry.pose,
     powerSnapshot: {
       packVoltageV: telemetry.power.packVoltage,
+      perCellV: +(telemetry.power.packVoltage / 6).toFixed(2),
+      batteryTempC: telemetry.power.batteryTempC,
       remainingPct: telemetry.power.remainingPct,
       packCurrentA: telemetry.power.packCurrent,
       cellsV: telemetry.power.cells,
@@ -63,9 +92,8 @@ export function exportMissionJson(
     missionEvents: [...events].reverse(),
   };
 
-  const filename = `airmouse_nidar_snapshot_${stampForFile()}.json`;
-  triggerDownload(filename, JSON.stringify(payload, null, 2), 'application/json');
-  return filename;
+  const filename = `roxx-gcs-sortie-07_${stampForFile()}.json`;
+  return saveOutputFile(filename, JSON.stringify(payload, null, 2), 'application/json', 'JSON Snapshot', ['json']);
 }
 
 function csvEscape(value: string | number): string {
@@ -76,7 +104,10 @@ function csvEscape(value: string | number): string {
   return s;
 }
 
-export function exportTargetsCsv(targets: DetectedTarget[], events?: MissionEvent[]): string {
+export async function exportTargetsCsv(
+  targets: DetectedTarget[],
+  events?: MissionEvent[]
+): Promise<string | null> {
   const headers = [
     'target_id',
     'class',
@@ -133,7 +164,6 @@ export function exportTargetsCsv(targets: DetectedTarget[], events?: MissionEven
     }
   }
 
-  const filename = `airmouse_nidar_targets_${stampForFile()}.csv`;
-  triggerDownload(filename, lines.join('\n'), 'text/csv;charset=utf-8;');
-  return filename;
+  const filename = `roxx-gcs-targets_${stampForFile()}.csv`;
+  return saveOutputFile(filename, lines.join('\n'), 'text/csv;charset=utf-8;', 'CSV Mission Log', ['csv']);
 }

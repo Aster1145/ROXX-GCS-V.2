@@ -174,13 +174,17 @@ export const MissionControlStrip: React.FC<MissionControlStripProps> = ({
 
               {/* Right sub-column: Backlit LCD + 2x2 buttons */}
               <div className="flex flex-col justify-between gap-2 w-[156px]">
-                <div className="gcs-lcd rounded-md px-2.5 py-1.5 font-mono text-[11px] font-bold tabular-nums leading-snug">
-                  <div className="flex justify-between">
+                <div
+                  className="gcs-lcd rounded-md px-2.5 py-1.5 font-mono text-[11px] font-bold tabular-nums leading-snug"
+                  title={`6S1P Pack Temp: ${power.batteryTempC.toFixed(1)}°C`}
+                >
+                  <div className="flex justify-between gap-2">
                     <span>{power.packVoltage.toFixed(1)} VOLT</span>
-                    <span>{Math.round(compute.socTempC)}°C</span>
+                    <span>{(power.packVoltage / 6).toFixed(2)}V/cell</span>
                   </div>
-                  <div className="text-[10.5px] opacity-85 mt-0.5">
-                    {power.mahUsed} / {power.mahCapacity} MAH
+                  <div className="flex justify-between text-[10px] opacity-85 mt-0.5">
+                    <span>{power.mahUsed} / {power.mahCapacity} MAH</span>
+                    <span>{power.batteryTempC.toFixed(0)}°C</span>
                   </div>
                 </div>
 

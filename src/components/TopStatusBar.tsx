@@ -11,12 +11,17 @@ import {
   OctagonX,
   Pause,
   PlaneLanding,
+  Radio,
+  RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
+  Usb,
   Users,
   Wifi,
   X,
   Zap,
 } from 'lucide-react';
+import { isTauriRuntime, listSerialPorts, type SerialPortEntry } from '../engine/liveBridge';
 import type {
   DataSourceMode,
   LiveBridgeConfig,
@@ -25,12 +30,13 @@ import type {
   TelemetrySnapshot,
 } from '../types/gcs';
 
-export type WorkspaceTab = 'OVERVIEW' | 'TARGETS' | 'DIAGNOSTICS' | 'LOGBOOK';
+export type WorkspaceTab = 'OVERVIEW' | 'TARGETS' | 'DIAGNOSTICS' | 'LOGBOOK' | 'PARAMETERS';
 
 interface TopStatusBarProps {
   telemetry: TelemetrySnapshot;
   activeTab: WorkspaceTab;
-  targetCount: number;
+  confirmedTargetCount: number;
+  pendingTargetCount: number;
   newTargetCount: number;
   dataSource: DataSourceMode;
   liveBridge: LiveBridgeConfig;
@@ -40,6 +46,14 @@ interface TopStatusBarProps {
   onRestoreVio: () => void;
   onDismissBanner: () => void;
   onOpenBridgeModal: () => void;
+  onConnectNativeLink: (config: {
+    mode: 'serial' | 'udp' | 'simulation';
+    port?: string;
+    baud?: number;
+    udpAddress?: string;
+    radxaUrl?: string;
+  }) => void;
+  onDisconnectLink: () => void;
   onOpenShortcuts: () => void;
 }
 
@@ -52,7 +66,8 @@ function railColor(health: RailHealth) {
 export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   telemetry,
   activeTab,
-  targetCount,
+  confirmedTargetCount,
+  pendingTargetCount,
   newTargetCount,
   dataSource,
   liveBridge,
@@ -62,15 +77,37 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   onRestoreVio,
   onDismissBanner,
   onOpenBridgeModal,
+  onConnectNativeLink,
+  onDisconnectLink,
   onOpenShortcuts,
 }) => {
   const [powerOpen, setPowerOpen] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkMode, setLinkMode] = useState<'simulation' | 'serial' | 'udp'>('simulation');
+  const [serialPorts, setSerialPorts] = useState<SerialPortEntry[]>([]);
+  const [selectedPort, setSelectedPort] = useState('');
+  const [baud, setBaud] = useState(57600);
+  const [udpAddress, setUdpAddress] = useState('udpin:0.0.0.0:14550');
+  const [radxaUrl, setRadxaUrl] = useState('ws://192.168.10.2:8765');
+
   const powerRef = useRef<HTMLDivElement>(null);
+  const linkRef = useRef<HTMLDivElement>(null);
+
+  const refreshPorts = async () => {
+    const ports = await listSerialPorts();
+    setSerialPorts(ports);
+    if (ports.length > 0 && !selectedPort) {
+      setSelectedPort(ports[0].portName);
+    }
+  };
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
       if (powerRef.current && !powerRef.current.contains(e.target as Node)) {
         setPowerOpen(false);
+      }
+      if (linkRef.current && !linkRef.current.contains(e.target as Node)) {
+        setLinkOpen(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
@@ -84,17 +121,26 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   const showThermalStrip =
     !showNavBanner && (telemetry.compute.thermalThrottling || telemetry.compute.vpuThrottling);
 
-  const navItems: Array<{ id: WorkspaceTab; label: string; icon: React.ReactNode; badge?: number; alert?: boolean }> = [
+  const navItems: Array<{
+    id: WorkspaceTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    badgeTitle?: string;
+    alert?: boolean;
+  }> = [
     { id: 'OVERVIEW', label: 'Overview', icon: <Compass className="h-3.5 w-3.5" /> },
     {
       id: 'TARGETS',
       label: 'Targets',
       icon: <Users className="h-3.5 w-3.5" />,
-      badge: targetCount,
+      badge: confirmedTargetCount,
+      badgeTitle: `Confirmed targets: ${confirmedTargetCount} · Pending / Unconfirmed: ${pendingTargetCount}`,
       alert: newTargetCount > 0,
     },
     { id: 'DIAGNOSTICS', label: 'Diagnostics', icon: <Activity className="h-3.5 w-3.5" /> },
     { id: 'LOGBOOK', label: 'Logbook', icon: <BookOpen className="h-3.5 w-3.5" /> },
+    { id: 'PARAMETERS', label: 'Parameters', icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
   ];
 
   const sourceLabel =
@@ -129,7 +175,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
               </svg>
             </div>
             <span className="text-[14px] font-semibold tracking-tight text-[#f1f3f5]">
-              airmouse
+              ROXX GCS
             </span>
           </div>
 
@@ -141,6 +187,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => onTabChange(item.id)}
+                  title={item.badgeTitle}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium transition-colors ${
                     active
                       ? 'bg-[#22252b] text-white'
@@ -168,30 +215,181 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
 
         {/* Right: Vehicle Selector + Battery + Link + Safety */}
         <div className="flex items-center gap-3 shrink-0">
-          {/* Vehicle & Telemetry Link Selector */}
-          <button
-            type="button"
-            onClick={onOpenBridgeModal}
-            title="Configure MAVLink / ROS 2 WebSocket bridge"
-            className="hidden sm:inline-flex items-center gap-2 rounded-lg bg-[#1d1f24] hover:bg-[#24272d] border border-white/[0.07] px-2.5 py-1 text-left transition-colors"
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                armState === 'KILLED'
-                  ? 'bg-red-500 animate-gcs-pulse'
-                  : isFallback
-                    ? 'bg-amber-400 animate-gcs-pulse'
-                    : dataSource === 'LIVE' && liveBridge.status !== 'CONNECTED'
-                      ? 'bg-amber-400'
-                      : 'bg-emerald-400'
-              }`}
-            />
-            <div className="leading-tight">
-              <div className="text-[11px] font-medium text-[#e8eaed]">AirMouse H7</div>
-              <div className="text-[9.5px] text-[#8c929c]">{sourceLabel}</div>
-            </div>
-            <ChevronDown className="h-3.5 w-3.5 text-[#7a808a] ml-1" />
-          </button>
+          {/* Vehicle & Telemetry Link Selector + Connection Popover */}
+          <div className="relative hidden sm:block" ref={linkRef}>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !linkOpen;
+                setLinkOpen(next);
+                if (next && isTauriRuntime()) {
+                  void refreshPorts();
+                }
+              }}
+              title="Switch Simulation, Serial (Holybro 433 MHz / USB), or UDP (5 GHz Radxa)"
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1d1f24] hover:bg-[#24272d] border border-white/[0.07] px-2.5 py-1 text-left transition-colors"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  armState === 'KILLED'
+                    ? 'bg-red-500 animate-gcs-pulse'
+                    : isFallback
+                      ? 'bg-amber-400 animate-gcs-pulse'
+                      : dataSource === 'LIVE' && liveBridge.status !== 'CONNECTED'
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
+                }`}
+              />
+              <div className="leading-tight">
+                <div className="text-[11px] font-medium text-[#e8eaed]">AirMouse H7</div>
+                <div className="text-[9.5px] text-[#8c929c]">{sourceLabel}</div>
+              </div>
+              <ChevronDown className="h-3.5 w-3.5 text-[#7a808a] ml-1" />
+            </button>
+
+            {linkOpen && (
+              <div className="absolute right-0 mt-2 w-80 rounded-xl bg-[#191b1f] border border-white/[0.1] shadow-2xl p-3.5 z-50 space-y-3 text-[11.5px]">
+                <div className="flex items-center justify-between pb-2 border-b border-white/[0.07]">
+                  <span className="font-semibold text-[#e8eaed]">MAVLink 2 &amp; Companion Link</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLinkOpen(false);
+                      onOpenBridgeModal();
+                    }}
+                    className="text-[10.5px] text-[#8fa8e8] hover:underline"
+                  >
+                    Advanced WS
+                  </button>
+                </div>
+
+                {/* Mode Switch */}
+                <div className="grid grid-cols-3 gap-1 bg-[#121316] p-1 rounded-lg border border-white/[0.06] text-[10.5px]">
+                  {[
+                    { id: 'simulation' as const, label: 'Simulation' },
+                    { id: 'serial' as const, label: 'Serial / SiK' },
+                    { id: 'udp' as const, label: 'UDP 5 GHz' },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        setLinkMode(m.id);
+                        if (m.id === 'serial' && isTauriRuntime()) void refreshPorts();
+                      }}
+                      className={`py-1 rounded-md font-medium transition-colors ${
+                        linkMode === m.id ? 'bg-[#2a2e36] text-white' : 'text-[#8c929c] hover:text-white'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {linkMode === 'serial' && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#8c929c] inline-flex items-center gap-1 text-[10.5px]">
+                        <Usb className="h-3 w-3" /> USB / Holybro 433 MHz
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refreshPorts()}
+                        className="text-[10px] text-[#8fa8e8] inline-flex items-center gap-1 hover:underline"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" /> Scan
+                      </button>
+                    </div>
+                    <select
+                      value={selectedPort}
+                      onChange={(e) => setSelectedPort(e.target.value)}
+                      className="w-full rounded-md bg-[#121316] border border-white/[0.08] px-2.5 py-1.5 text-[11px] text-[#e8eaed]"
+                    >
+                      {serialPorts.length === 0 ? (
+                        <option value="">No serial ports detected</option>
+                      ) : (
+                        serialPorts.map((p) => (
+                          <option key={p.portName} value={p.portName}>
+                            {p.friendlyName} ({p.hardwareHint})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#8c929c] text-[10.5px]">Baud rate</span>
+                      <select
+                        value={baud}
+                        onChange={(e) => setBaud(Number(e.target.value))}
+                        className="rounded-md bg-[#121316] border border-white/[0.08] px-2 py-1 text-[11px] text-[#e8eaed]"
+                      >
+                        <option value={57600}>57600 (Holybro SiK)</option>
+                        <option value={115200}>115200 (USB Strix H7)</option>
+                        <option value={921600}>921600 (High-rate UART)</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {linkMode === 'udp' && (
+                  <div className="space-y-1.5">
+                    <label className="block text-[10.5px] text-[#8c929c] inline-flex items-center gap-1">
+                      <Radio className="h-3 w-3" /> UDP MAVLink Endpoint (5 GHz Router)
+                    </label>
+                    <input
+                      type="text"
+                      value={udpAddress}
+                      onChange={(e) => setUdpAddress(e.target.value)}
+                      className="w-full rounded-md bg-[#121316] border border-white/[0.08] px-2.5 py-1.5 font-mono text-[11px] text-[#e8eaed]"
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <label className="block text-[10.5px] text-[#8c929c]">
+                    Radxa 5B Companion Stream (5 GHz)
+                  </label>
+                  <input
+                    type="text"
+                    value={radxaUrl}
+                    onChange={(e) => setRadxaUrl(e.target.value)}
+                    placeholder="ws://192.168.10.2:8765"
+                    className="w-full rounded-md bg-[#121316] border border-white/[0.08] px-2.5 py-1.5 font-mono text-[11px] text-[#e8eaed]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1 border-t border-white/[0.07]">
+                  {dataSource === 'LIVE' && liveBridge.status === 'CONNECTED' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDisconnectLink();
+                        setLinkOpen(false);
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-red-500/20 border border-red-500/45 text-red-200 text-[11px] font-medium"
+                    >
+                      Disconnect
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onConnectNativeLink({
+                        mode: linkMode,
+                        port: selectedPort || undefined,
+                        baud,
+                        udpAddress,
+                        radxaUrl,
+                      });
+                      setLinkOpen(false);
+                    }}
+                    className="px-3 py-1 rounded-md bg-[#e59a6e] hover:bg-[#eba880] text-[#17191d] text-[11px] font-semibold"
+                  >
+                    {linkMode === 'simulation' ? 'Use Simulation' : 'Connect MAVLink 2'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Battery Readout + 6S1P Popover */}
           <div className="relative" ref={powerRef}>
@@ -333,7 +531,9 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 animate-gcs-pulse" />
             <span className="font-semibold text-amber-300 shrink-0">
-              {isFallback ? 'EKF3 Failover Active:' : 'VIO Degradation:'}
+              {isFallback
+                ? `EKF3 Failsafe Active (Set ${fc.ekfSourceSet}: OPTICAL FLOW + ToF):`
+                : 'VIO Degradation:'}
             </span>
             <span className="text-amber-100/90 truncate">
               {perception.vioFallbackReason ?? 'OAK-D tracking degraded'} ·{' '}

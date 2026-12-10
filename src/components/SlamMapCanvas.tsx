@@ -1183,6 +1183,25 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
         <CompassDial headingDeg={hdg} />
       </div>
 
+      {/* Compact Target Confirmation Legend Pill */}
+      <div
+        className="pointer-events-auto hidden md:flex items-center gap-3 absolute bottom-3 left-1/2 -translate-x-1/2 z-10 gcs-hud-card rounded-lg px-3 py-1.5 text-[10.5px] text-[#c2c7d0] select-none"
+        title="Header badge counts Confirmed (verified & deduplicated) targets only. Pending detections and unvisited rooms are shown dimmed on the map."
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-emerald-400" />
+          <span>Confirmed</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-[#e59a6e]" />
+          <span>Pending</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-sm bg-emerald-400/20 border border-emerald-400/45" />
+          <span className="text-[#8c929c]">Room S1–S6</span>
+        </span>
+      </div>
+
       {/* Selected Target Inspection Card */}
       {selectedTarget && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 w-72 rounded-xl gcs-hud-card p-3.5 z-20">

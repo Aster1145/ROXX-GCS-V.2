@@ -127,7 +127,15 @@ export const SafetyConfirmModal: React.FC<SafetyConfirmModalProps> = ({
           {isKill && (
             <>
               <p className="text-red-200 leading-relaxed">
-                Transmits <code className="font-mono text-[11px] bg-red-950/70 px-1 py-0.5 rounded">MAV_CMD_DO_FLIGHTTERMINATION</code> to Zerodrag Strix H7 and immediately de-energizes all four ESC outputs.{' '}
+                Transmits ArduPilot force-disarm{' '}
+                <code className="font-mono text-[11px] bg-red-950/70 px-1 py-0.5 rounded">
+                  MAV_CMD_COMPONENT_ARM_DISARM (param1=0, param2=21196)
+                </code>{' '}
+                alongside{' '}
+                <code className="font-mono text-[11px] bg-red-950/70 px-1 py-0.5 rounded">
+                  MAV_CMD_DO_FLIGHTTERMINATION
+                </code>{' '}
+                to Zerodrag Strix H7 and immediately cuts all four ESC outputs.{' '}
                 <strong className="text-white">AirMouse will free-fall immediately.</strong>
               </p>
               <div className="gcs-recess rounded p-2.5 grid grid-cols-3 gap-2 font-mono text-[10.5px] tabular-nums text-center">

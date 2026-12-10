@@ -1,23 +1,192 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { FlightMode, LiveBridgeConfig } from '../types/gcs';
 
+export interface SerialPortEntry {
+  portName: string;
+  friendlyName: string;
+  hardwareHint: string;
+}
+
+export interface CommandAckResult {
+  command: string;
+  accepted: boolean;
+  resultCode: number;
+  message: string;
+}
+
+export interface KillCommandResponse {
+  forceDisarm: CommandAckResult;
+  flightTermination: CommandAckResult;
+}
+
+export interface MavlinkTelemetryPayload {
+  connected: boolean;
+  linkAddress: string;
+  flightMode: string;
+  armed: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  groundSpeed: number;
+  rollDeg: number;
+  pitchDeg: number;
+  yawRad: number;
+  headingDeg: number;
+  packVoltage: number;
+  packCurrent: number;
+  remainingPct: number;
+  mahUsed: number;
+  perCellVoltage: number;
+  batteryTempC: number | null;
+  altitudeAgl: number;
+  flowQuality: number;
+  flowVx: number;
+  flowVy: number;
+  ekfSourceSet: number;
+  vioActive: boolean;
+  linkQualityPct: number;
+  rssiDbm: number;
+  vibeX: number;
+  vibeY: number;
+  vibeZ: number;
+  clip0: number;
+  clip1: number;
+  statusText: string | null;
+}
+
 export interface IncomingTelemetryPatch {
-  pose?: { x?: number; y?: number; z?: number; yawRad?: number; vx?: number; vy?: number; vz?: number; rollDeg?: number; pitchDeg?: number };
+  pose?: {
+    x?: number;
+    y?: number;
+    z?: number;
+    yawRad?: number;
+    vx?: number;
+    vy?: number;
+    vz?: number;
+    rollDeg?: number;
+    pitchDeg?: number;
+  };
   flightMode?: FlightMode;
   armed?: boolean;
   packVoltage?: number;
   packCurrent?: number;
   remainingPct?: number;
+  mahUsed?: number;
+  batteryTempC?: number;
   vioActive?: boolean;
+  ekfSourceSet?: 1 | 2;
   featureCount?: number;
   tofRangeM?: number;
+  flowQuality?: number;
+  flowVx?: number;
+  flowVy?: number;
+  linkQualityPct?: number;
+  rssiDbm?: number;
+  vibeX?: number;
+  vibeY?: number;
+  vibeZ?: number;
+  clip0?: number;
+  clip1?: number;
+  radxaCpuPct?: number;
+  radxaTempC?: number;
+  oakdFps?: number;
+  ambientLux?: number;
+  statusText?: string;
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export async function listSerialPorts(): Promise<SerialPortEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SerialPortEntry[]>('list_serial_ports');
 }
 
 export class TelemetryBridgeClient {
   private ws: WebSocket | null = null;
+  private unlistenMavlink: UnlistenFn | null = null;
   private rxWindowCount = 0;
   private rxTotal = 0;
   private rateTimer: number | null = null;
   private protocol: LiveBridgeConfig['protocol'] = 'rosbridge_v2';
+
+  async connectNativeMavlink(
+    config: { mode: 'serial' | 'udp' | 'simulation'; port?: string; baud?: number; udpAddress?: string },
+    callbacks: {
+      onStatus: (status: LiveBridgeConfig['status'], error?: string | null) => void;
+      onRate: (rxHz: number, rxTotal: number) => void;
+      onPatch: (patch: IncomingTelemetryPatch) => void;
+    }
+  ): Promise<string> {
+    this.disconnect();
+    if (!isTauriRuntime()) {
+      throw new Error('Native MAVLink requires the Tauri desktop runtime.');
+    }
+
+    callbacks.onStatus('CONNECTING', null);
+    this.rxWindowCount = 0;
+
+    try {
+      this.unlistenMavlink = await listen<MavlinkTelemetryPayload>('mavlink-telemetry', (event) => {
+        const p = event.payload;
+        this.rxWindowCount += 1;
+        this.rxTotal += 1;
+        callbacks.onPatch({
+          pose: {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            vx: p.vx,
+            vy: p.vy,
+            vz: p.vz,
+            rollDeg: p.rollDeg,
+            pitchDeg: p.pitchDeg,
+            yawRad: p.yawRad,
+          },
+          flightMode: (p.flightMode || 'AUTO') as FlightMode,
+          armed: p.armed,
+          packVoltage: p.packVoltage > 0 ? p.packVoltage : undefined,
+          packCurrent: p.packCurrent,
+          remainingPct: p.remainingPct > 0 ? p.remainingPct : undefined,
+          mahUsed: p.mahUsed > 0 ? p.mahUsed : undefined,
+          batteryTempC: p.batteryTempC ?? undefined,
+          tofRangeM: p.altitudeAgl > 0 ? p.altitudeAgl : undefined,
+          flowQuality: p.flowQuality,
+          flowVx: p.flowVx,
+          flowVy: p.flowVy,
+          ekfSourceSet: p.ekfSourceSet === 2 ? 2 : 1,
+          vioActive: p.vioActive,
+          linkQualityPct: p.linkQualityPct > 0 ? p.linkQualityPct : undefined,
+          rssiDbm: p.rssiDbm !== 0 ? p.rssiDbm : undefined,
+          vibeX: p.vibeX,
+          vibeY: p.vibeY,
+          vibeZ: p.vibeZ,
+          clip0: p.clip0,
+          clip1: p.clip1,
+          statusText: p.statusText ?? undefined,
+        });
+      });
+
+      const msg = await invoke<string>('connect_link', { config });
+      callbacks.onStatus('CONNECTED', null);
+
+      this.rateTimer = window.setInterval(() => {
+        callbacks.onRate(this.rxWindowCount, this.rxTotal);
+        this.rxWindowCount = 0;
+      }, 1000);
+
+      return msg;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      callbacks.onStatus('ERROR', message);
+      throw new Error(message);
+    }
+  }
 
   connect(
     url: string,
@@ -101,6 +270,10 @@ export class TelemetryBridgeClient {
           if (typeof body.vioActive === 'boolean') patch.vioActive = body.vioActive;
           if (typeof body.featureCount === 'number') patch.featureCount = body.featureCount;
           if (typeof body.tofRangeM === 'number') patch.tofRangeM = body.tofRangeM;
+          if (typeof body.radxaCpuPct === 'number') patch.radxaCpuPct = body.radxaCpuPct;
+          if (typeof body.radxaTempC === 'number') patch.radxaTempC = body.radxaTempC;
+          if (typeof body.oakdFps === 'number') patch.oakdFps = body.oakdFps;
+          if (typeof body.ambientLux === 'number') patch.ambientLux = body.ambientLux;
           callbacks.onPatch(patch);
         }
       } catch {
@@ -130,8 +303,52 @@ export class TelemetryBridgeClient {
     };
   }
 
+  async sendNativeFlightMode(mode: FlightMode): Promise<CommandAckResult | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<CommandAckResult>('set_flight_mode', { mode });
+  }
+
+  async sendNativeHold(): Promise<CommandAckResult | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<CommandAckResult>('cmd_hold');
+  }
+
+  async sendNativeLand(): Promise<CommandAckResult | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<CommandAckResult>('cmd_land');
+  }
+
+  async sendNativeArmDisarm(arm: boolean): Promise<CommandAckResult | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<CommandAckResult>('cmd_arm_disarm', { arm });
+  }
+
+  async sendNativeGuidedGoto(x: number, y: number, z: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>('cmd_guided_goto', { x, y, z });
+  }
+
+  async sendNativeEmergencyKill(): Promise<KillCommandResponse | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<KillCommandResponse>('cmd_emergency_kill');
+  }
+
   sendCommand(command: string, params: Record<string, unknown> = {}): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (command === 'KILL') {
+      const forceDisarm = this.publishCommand('MAV_CMD_COMPONENT_ARM_DISARM', {
+        param1: 0,
+        param2: 21196,
+      });
+      const terminate = this.publishCommand('MAV_CMD_DO_FLIGHTTERMINATION', {
+        param1: 1,
+      });
+      return forceDisarm && terminate;
+    }
+    return this.publishCommand(command, params);
+  }
+
+  private publishCommand(command: string, params: Record<string, unknown>): boolean {
     if (this.protocol === 'rosbridge_v2') {
       return this.sendRaw({
         op: 'publish',
@@ -156,6 +373,13 @@ export class TelemetryBridgeClient {
     if (this.rateTimer !== null) {
       window.clearInterval(this.rateTimer);
       this.rateTimer = null;
+    }
+    if (this.unlistenMavlink) {
+      this.unlistenMavlink();
+      this.unlistenMavlink = null;
+    }
+    if (isTauriRuntime()) {
+      void invoke('disconnect_link').catch(() => {});
     }
     if (this.ws) {
       const s = this.ws;

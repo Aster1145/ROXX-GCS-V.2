@@ -295,7 +295,7 @@ export const DEFAULT_WAYPOINTS: Waypoint[] = [
   { id: 9, label: 'WP-9', x: 14.5, y: 3.5, z: 1.25, action: 'CORRIDOR', reached: false },
   { id: 10, label: 'WP-10', x: 14.5, y: 6.5, z: 1.25, action: 'CORRIDOR', reached: false },
   { id: 11, label: 'WP-11', x: 13.5, y: 8.5, z: 1.25, action: 'SCAN', reached: false },
-  { id: 12, label: 'WP-12', x: 9.5, y: 6.5, z: 1.25, action: 'CORRIDOR', reached: false },
+  { id: 12, label: 'WP-12', x: 9.5, y: 5.5, z: 1.25, action: 'CORRIDOR', reached: false },
   { id: 13, label: 'WP-13', x: 8.5, y: 7.5, z: 1.25, action: 'SCAN', reached: false },
   { id: 14, label: 'WP-14', x: 2.5, y: 8.5, z: 1.25, action: 'SCAN', reached: false },
   { id: 15, label: 'WP-15', x: 0.5, y: 5.5, z: 1.25, action: 'RTL', reached: false },

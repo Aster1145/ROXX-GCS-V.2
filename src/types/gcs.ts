@@ -98,6 +98,7 @@ export interface PowerTelemetry {
   mahUsed: number;
   mahCapacity: number;
   packTempC: number;
+  batteryTempC: number;
   cells: [number, number, number, number, number, number];
   cellDeltaMv: number;
   cellWarning: RailHealth;

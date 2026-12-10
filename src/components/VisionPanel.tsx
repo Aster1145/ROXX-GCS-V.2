@@ -552,24 +552,8 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
         }
       }
 
-      // Top-left live sensor overlay pill
-      const tag = isDepth
-        ? `OAK-D STEREO · ${perception.stereoBaselineCm}cm BASE`
-        : isVio
-          ? `STEREO VIO · ${perception.featureCount} KPTS (${perception.inlierRatioPct}%)`
-          : `OAK-D RGB · ${perception.modelName}`;
-      ctx.font = '600 9px "JetBrains Mono", monospace';
-      const tagW = ctx.measureText(tag).width + 12;
-      ctx.fillStyle = 'rgba(6, 10, 15, 0.78)';
-      ctx.fillRect(8, 8, tagW, 17);
-      ctx.strokeStyle = perception.vioStatus === 'LOST' ? 'rgba(245,158,11,0.65)' : 'rgba(51,70,96,0.75)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(8, 8, tagW, 17);
-      ctx.fillStyle = perception.vioStatus === 'LOST' ? '#fcd34d' : '#e2e8f0';
-      ctx.textAlign = 'left';
-      ctx.fillText(tag, 14, 19.5);
-
       if (isSmoke) {
+        ctx.font = '600 9px "JetBrains Mono", monospace';
         const warn = 'LOW-LUX / LOW-TEXTURE — VIO STARVED';
         const ww = ctx.measureText(warn).width + 14;
         ctx.fillStyle = 'rgba(68, 38, 5, 0.88)';
@@ -667,21 +651,11 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
       ctx.arc(cx + vxPx * 1.9, cy + vyPx * 1.9, 3.2, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = 'rgba(6, 10, 15, 0.82)';
-      ctx.fillRect(8, 8, 198, 17);
-      ctx.fillStyle = isActiveNav ? '#fcd34d' : '#cbd5e1';
-      ctx.font = '600 9px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(
-        `NADIR FLOW · ${isActiveNav ? 'PRIMARY NAV ACTIVE' : 'HOT STANDBY'}`,
-        13,
-        19.5
-      );
-
       ctx.fillStyle = '#94a3b8';
       ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
       ctx.fillText(
-        `VX ${opticalFlow.vx >= 0 ? '+' : ''}${opticalFlow.vx.toFixed(2)} m/s   VY ${opticalFlow.vy >= 0 ? '+' : ''}${opticalFlow.vy.toFixed(2)} m/s`,
+        `VX ${opticalFlow.vx >= 0 ? '+' : ''}${opticalFlow.vx.toFixed(2)}   VY ${opticalFlow.vy >= 0 ? '+' : ''}${opticalFlow.vy.toFixed(2)}`,
         10,
         h - 10
       );
@@ -739,9 +713,20 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
   const isFallback = navSource === 'FLOW_TOF_FALLBACK';
   const hdg = Math.round(headingDegFromYaw(pose.yawRad));
 
+  const feedHeaderLabel =
+    feedMode === 'STEREO_DEPTH'
+      ? 'OAK-D DEPTH'
+      : feedMode === 'VIO_IMU'
+        ? `VIO · ${perception.featureCount}p`
+        : feedMode === 'FLOW_TOF'
+          ? isFallback
+            ? 'FLOW · ACTIVE'
+            : 'FLOW · STBY'
+          : 'OAK-D RGB · YOLO';
+
   return (
-    <div className="flex flex-col gap-2 w-[212px] select-none pointer-events-auto">
-      {/* Floating Card 1: Altitude + Live OAK-D Viewport + Heading (matching Photo 1 & 2) */}
+    <div className="flex flex-col gap-2 w-[232px] select-none pointer-events-auto">
+      {/* Floating Card 1: Altitude + Live OAK-D Viewport + Heading */}
       <div className="gcs-hud-card rounded-xl p-2.5 flex flex-col gap-2">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -763,43 +748,59 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
         {/* Live Raycasted Camera Viewport */}
         <div
           ref={containerRef}
-          className="relative h-[132px] w-full rounded-lg bg-[#0d0f12] overflow-hidden border border-white/[0.08]"
+          className="relative h-[138px] w-full rounded-lg bg-[#0d0f12] overflow-hidden border border-white/[0.08]"
         >
           <canvas ref={canvasRef} className="w-full h-full block" />
 
-          {/* Overlay toggles for RGB/Depth */}
-          {(feedMode === 'RGB_AI' || feedMode === 'STEREO_DEPTH') && telemetry.links.oakd.connected && (
-            <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setShowBoxes((v) => !v)}
-                title="Toggle AI bounding boxes"
-                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-medium border transition-colors ${
-                  showBoxes
-                    ? 'bg-[#181a1d]/85 text-[#8fa8e8] border-[#8fa8e8]/45'
-                    : 'bg-[#181a1d]/70 text-[#7a808a] border-white/[0.08]'
-                }`}
-              >
-                <Scan className="h-2.5 w-2.5" />
-                AI
-              </button>
-              {feedMode === 'RGB_AI' && (
-                <button
-                  type="button"
-                  onClick={() => setShowFeaturesOverlay((v) => !v)}
-                  title="Toggle VIO keypoints"
-                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-medium border transition-colors ${
-                    showFeaturesOverlay
-                      ? 'bg-[#181a1d]/85 text-[#e59a6e] border-[#e59a6e]/45'
-                      : 'bg-[#181a1d]/70 text-[#7a808a] border-white/[0.08]'
-                  }`}
-                >
-                  <Sparkles className="h-2.5 w-2.5" />
-                  Pts
-                </button>
+          {/* Clean non-overlapping top overlay header bar */}
+          <div className="absolute top-0 inset-x-0 px-1.5 py-1 bg-[#0b0d10]/80 backdrop-blur-sm border-b border-white/[0.06] flex items-center justify-between gap-2">
+            <span
+              className={`shrink-0 font-mono text-[9px] font-semibold tracking-tight truncate max-w-[112px] ${
+                perception.vioStatus === 'LOST' ? 'text-amber-300' : 'text-[#d5d8de]'
+              }`}
+              title={`${feedHeaderLabel} · ${perception.modelName}`}
+            >
+              {feedHeaderLabel}
+            </span>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="shrink-0 font-mono text-[9px] tabular-nums text-[#9ba1ab]">
+                {perception.fps.toFixed(0)} FPS
+              </span>
+              {(feedMode === 'RGB_AI' || feedMode === 'STEREO_DEPTH') && telemetry.links.oakd.connected && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowBoxes((v) => !v)}
+                    title="Toggle AI bounding boxes"
+                    className={`shrink-0 inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[8.5px] font-medium border transition-colors ${
+                      showBoxes
+                        ? 'bg-[#181a1d]/90 text-[#8fa8e8] border-[#8fa8e8]/45'
+                        : 'bg-[#181a1d]/70 text-[#7a808a] border-white/[0.08]'
+                    }`}
+                  >
+                    <Scan className="h-2.5 w-2.5" />
+                    AI
+                  </button>
+                  {feedMode === 'RGB_AI' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFeaturesOverlay((v) => !v)}
+                      title="Toggle VIO keypoints"
+                      className={`shrink-0 inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[8.5px] font-medium border transition-colors ${
+                        showFeaturesOverlay
+                          ? 'bg-[#181a1d]/90 text-[#e59a6e] border-[#e59a6e]/45'
+                          : 'bg-[#181a1d]/70 text-[#7a808a] border-white/[0.08]'
+                      }`}
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                      Pts
+                    </button>
+                  )}
+                </>
               )}
             </div>
-          )}
+          </div>
         </div>
 
         {/* Compact Feed Switcher */}

@@ -114,6 +114,11 @@ function buildPower(
 
   const remainAh = (mahCapacity - mahUsed) / 1000;
   const estFlightMin = +(isSpinning ? (remainAh / Math.max(packCurrent, 8)) * 60 : (remainAh / 14.2) * 60).toFixed(1);
+  const batteryTempC = +clamp(
+    32.6 + Math.min(3.8, missionSec * 0.032) + Math.sin(missionSec * 0.55) * 0.4 + (railSag ? 1.6 : 0),
+    32.0,
+    38.0
+  ).toFixed(1);
 
   return {
     packVoltage,
@@ -122,7 +127,8 @@ function buildPower(
     remainingPct,
     mahUsed,
     mahCapacity,
-    packTempC: +(29.4 + missionSec * 0.065 + (railSag ? 9.5 : 0)).toFixed(1),
+    packTempC: batteryTempC,
+    batteryTempC,
     cells,
     cellDeltaMv,
     cellWarning,

@@ -7,7 +7,7 @@ import {
   clamp,
   isPointBlocked,
 } from './data/arena';
-import { TelemetryBridgeClient, type IncomingTelemetryPatch } from './engine/liveBridge';
+import { TelemetryBridgeClient, isTauriRuntime, type IncomingTelemetryPatch } from './engine/liveBridge';
 import {
   createInitialSimState,
   pushEvent,
@@ -32,6 +32,7 @@ import { SlamMapCanvas } from './components/SlamMapCanvas';
 import { VisionPanel } from './components/VisionPanel';
 import { SpeedAltitudeGraph, type TelemetrySample } from './components/SpeedAltitudeGraph';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
+import { ParametersPanel } from './components/ParametersPanel';
 import { BottomDock, type DockTab } from './components/BottomDock';
 import { BridgeConfigModal, SafetyConfirmModal, ShortcutsModal } from './components/Modals';
 
@@ -209,11 +210,15 @@ export function App() {
       };
       nextPose.groundSpeed = +Math.hypot(nextPose.vx, nextPose.vy).toFixed(2);
       const nextNav =
-        patch.vioActive === undefined
-          ? t.navSource
-          : patch.vioActive
+        patch.ekfSourceSet === 2
+          ? 'FLOW_TOF_FALLBACK'
+          : patch.ekfSourceSet === 1
             ? 'VIO_PRIMARY'
-            : 'FLOW_TOF_FALLBACK';
+            : patch.vioActive === undefined
+              ? t.navSource
+              : patch.vioActive
+                ? 'VIO_PRIMARY'
+                : 'FLOW_TOF_FALLBACK';
 
       const lastPt = prev.trajectory[prev.trajectory.length - 1];
       const moved = !lastPt || Math.hypot(nextPose.x - lastPt.x, nextPose.y - lastPt.y) > 0.08;
@@ -221,8 +226,26 @@ export function App() {
         ? [...prev.trajectory.slice(-480), { x: nextPose.x, y: nextPose.y, z: nextPose.z, t: t.missionSec, navSource: nextNav }]
         : prev.trajectory;
 
+      let events = prev.events;
+      let eventCounter = prev.eventCounter;
+      if (patch.statusText) {
+        const res = pushEvent(
+          events,
+          eventCounter,
+          prev.simStartEpochMs,
+          t.missionSec,
+          nextNav === 'FLOW_TOF_FALLBACK' ? 'WARN' : 'INFO',
+          'MAVLINK',
+          patch.statusText
+        );
+        events = res.events;
+        eventCounter = res.counter;
+      }
+
       return {
         ...prev,
+        events,
+        eventCounter,
         trajectory,
         telemetry: {
           ...t,
@@ -235,11 +258,41 @@ export function App() {
             packVoltage: patch.packVoltage ?? t.power.packVoltage,
             packCurrent: patch.packCurrent ?? t.power.packCurrent,
             remainingPct: patch.remainingPct ?? t.power.remainingPct,
+            mahUsed: patch.mahUsed ?? t.power.mahUsed,
+            batteryTempC: patch.batteryTempC ?? t.power.batteryTempC,
+            packTempC: patch.batteryTempC ?? t.power.packTempC,
+          },
+          compute: {
+            ...t.compute,
+            cpuPct: patch.radxaCpuPct ?? t.compute.cpuPct,
+            socTempC: patch.radxaTempC ?? t.compute.socTempC,
+          },
+          fc: {
+            ...t.fc,
+            ekfSourceSet: patch.ekfSourceSet ?? t.fc.ekfSourceSet,
+            vibeX: patch.vibeX ?? t.fc.vibeX,
+            vibeY: patch.vibeY ?? t.fc.vibeY,
+            vibeZ: patch.vibeZ ?? t.fc.vibeZ,
+            clip0: patch.clip0 ?? t.fc.clip0,
+            clip1: patch.clip1 ?? t.fc.clip1,
+            rcLink: {
+              ...t.fc.rcLink,
+              linkQualityPct: patch.linkQualityPct ?? t.fc.rcLink.linkQualityPct,
+              rssiDbm: patch.rssiDbm ?? t.fc.rcLink.rssiDbm,
+            },
           },
           perception: {
             ...t.perception,
+            fps: patch.oakdFps ?? t.perception.fps,
+            ambientLux: patch.ambientLux ?? t.perception.ambientLux,
             featureCount: patch.featureCount ?? t.perception.featureCount,
             vioStatus: patch.vioActive === false ? 'LOST' : patch.vioActive === true ? 'LOCKED' : t.perception.vioStatus,
+            opticalFlow: {
+              ...t.perception.opticalFlow,
+              quality: patch.flowQuality ?? t.perception.opticalFlow.quality,
+              vx: patch.flowVx ?? t.perception.opticalFlow.vx,
+              vy: patch.flowVy ?? t.perception.opticalFlow.vy,
+            },
             downwardTof: {
               ...t.perception.downwardTof,
               rangeM: patch.tofRangeM ?? t.perception.downwardTof.rangeM,
@@ -278,8 +331,57 @@ export function App() {
   const handleDisconnectBridge = useCallback(() => {
     bridgeClientRef.current?.disconnect();
     setLiveBridge((prev) => ({ ...prev, status: 'DISCONNECTED', rxHz: 0, lastError: null }));
-    showToast('WebSocket bridge disconnected', 'info');
+    showToast('Telemetry link disconnected', 'info');
   }, [showToast]);
+
+  const handleConnectNativeLink = useCallback(
+    async (cfg: {
+      mode: 'serial' | 'udp' | 'simulation';
+      port?: string;
+      baud?: number;
+      udpAddress?: string;
+      radxaUrl?: string;
+    }) => {
+      if (cfg.mode === 'simulation') {
+        bridgeClientRef.current?.disconnect();
+        setLiveBridge((prev) => ({ ...prev, status: 'DISCONNECTED', rxHz: 0, lastError: null }));
+        setDataSource('SIMULATION');
+        showToast('Switched to internal simulation mode', 'info');
+        return;
+      }
+
+      if (!isTauriRuntime()) {
+        setBridgeModalOpen(true);
+        showToast('Direct Serial/UDP MAVLink requires the Tauri desktop app — use WS bridge in browser', 'warn');
+        return;
+      }
+
+      setDataSource('LIVE');
+      const targetDesc = cfg.mode === 'serial' ? `serial:${cfg.port}:${cfg.baud ?? 57600}` : (cfg.udpAddress ?? 'udpin:0.0.0.0:14550');
+      setLiveBridge((prev) => ({ ...prev, url: targetDesc, lastError: null }));
+
+      try {
+        const msg = await bridgeClientRef.current!.connectNativeMavlink(cfg, {
+          onStatus: (status, error) => {
+            setLiveBridge((prev) => ({
+              ...prev,
+              status,
+              lastError: error ?? null,
+              rxHz: status === 'CONNECTED' ? prev.rxHz : 0,
+            }));
+          },
+          onRate: (rxHz, rxTotal) => {
+            setLiveBridge((prev) => ({ ...prev, rxHz, rxTotal }));
+          },
+          onPatch: applyLivePatch,
+        });
+        showToast(msg, 'ok');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'MAVLink connect failed', 'crit');
+      }
+    },
+    [applyLivePatch, showToast]
+  );
 
   const handleDataSourceChange = useCallback(
     (mode: DataSourceMode) => {
@@ -302,7 +404,20 @@ export function App() {
   const handleModeChange = useCallback(
     (mode: FlightMode) => {
       if (dataSource === 'LIVE') {
-        bridgeClientRef.current?.sendCommand('SET_MODE', { mode });
+        if (isTauriRuntime()) {
+          void bridgeClientRef.current
+            ?.sendNativeFlightMode(mode)
+            .then((ack) => {
+              if (!ack) return;
+              setSimState((prev) => {
+                const res = pushEvent(prev.events, prev.eventCounter, prev.simStartEpochMs, prev.telemetry.missionSec, ack.accepted ? 'NAV' : 'WARN', 'MAVLINK', `ACK ${ack.message}`);
+                return { ...prev, events: res.events, eventCounter: res.counter };
+              });
+            })
+            .catch((err) => showToast(`Mode ACK error: ${String(err)}`, 'warn'));
+        } else {
+          bridgeClientRef.current?.sendCommand('SET_MODE', { mode });
+        }
       }
       if (dataSource === 'REPLAY') {
         setDataSource('SIMULATION');
@@ -341,7 +456,33 @@ export function App() {
     (action: SafetyActionType) => {
       setPendingSafety(null);
       if (dataSource === 'LIVE') {
-        bridgeClientRef.current?.sendCommand(action);
+        if (isTauriRuntime()) {
+          const logAck = (msg: string, ok = true) => {
+            setSimState((prev) => {
+              const res = pushEvent(prev.events, prev.eventCounter, prev.simStartEpochMs, prev.telemetry.missionSec, ok ? 'NAV' : 'CRIT', 'MAVLINK', msg);
+              return { ...prev, events: res.events, eventCounter: res.counter };
+            });
+          };
+          if (action === 'KILL') {
+            void bridgeClientRef.current
+              ?.sendNativeEmergencyKill()
+              .then((res) => {
+                if (res) {
+                  logAck(`KILL ACK: ${res.forceDisarm.message} | ${res.flightTermination.message}`, res.forceDisarm.accepted);
+                }
+              })
+              .catch((err) => logAck(`KILL transmit error: ${String(err)}`, false));
+          } else if (action === 'HOLD') {
+            void bridgeClientRef.current?.sendNativeHold().then((ack) => ack && logAck(`ACK ${ack.message}`, ack.accepted));
+          } else if (action === 'LAND') {
+            void bridgeClientRef.current?.sendNativeLand().then((ack) => ack && logAck(`ACK ${ack.message}`, ack.accepted));
+          } else if (action === 'ARM_TOGGLE') {
+            const willArm = activeWorld.telemetry.armState !== 'ARMED';
+            void bridgeClientRef.current?.sendNativeArmDisarm(willArm).then((ack) => ack && logAck(`ACK ${ack.message}`, ack.accepted));
+          }
+        } else {
+          bridgeClientRef.current?.sendCommand(action);
+        }
       }
       if (dataSource === 'REPLAY') {
         setReplayPlaying(false);
@@ -369,7 +510,7 @@ export function App() {
           };
         }
         if (action === 'KILL') {
-          const res = pushEvent(prev.events, prev.eventCounter, prev.simStartEpochMs, t.missionSec, 'CRIT', 'SAFETY', 'MAV_CMD_DO_FLIGHTTERMINATION transmitted — ALL ESC OUTPUTS CUT (KILLED).');
+          const res = pushEvent(prev.events, prev.eventCounter, prev.simStartEpochMs, t.missionSec, 'CRIT', 'SAFETY', 'MAV_CMD_COMPONENT_ARM_DISARM (0, 21196) + MAV_CMD_DO_FLIGHTTERMINATION transmitted — ALL ESC OUTPUTS CUT (KILLED).');
           return {
             ...prev,
             events: res.events,
@@ -412,7 +553,11 @@ export function App() {
   const handleSetGuidedGoal = useCallback(
     (x: number, y: number, z: number) => {
       if (dataSource === 'LIVE') {
-        bridgeClientRef.current?.sendCommand('GOTO', { x, y, z });
+        if (isTauriRuntime()) {
+          void bridgeClientRef.current?.sendNativeGuidedGoto(x, y, z);
+        } else {
+          bridgeClientRef.current?.sendCommand('GOTO', { x, y, z });
+        }
       }
       setSimState((prev) => {
         const res = pushEvent(
@@ -647,14 +792,14 @@ export function App() {
     showToast('Sortie reset — launching from Home pad H', 'info');
   }, [showToast]);
 
-  const handleExportJson = useCallback(() => {
-    const file = exportMissionJson(activeWorld.telemetry, activeWorld.targets, activeWorld.events);
-    showToast(`Exported ${file}`, 'ok');
+  const handleExportJson = useCallback(async () => {
+    const file = await exportMissionJson(activeWorld.telemetry, activeWorld.targets, activeWorld.events);
+    if (file) showToast(`Exported ${file}`, 'ok');
   }, [activeWorld, showToast]);
 
-  const handleExportCsv = useCallback(() => {
-    const file = exportTargetsCsv(activeWorld.targets, activeWorld.events);
-    showToast(`Exported ${file}`, 'ok');
+  const handleExportCsv = useCallback(async () => {
+    const file = await exportTargetsCsv(activeWorld.targets, activeWorld.events);
+    if (file) showToast(`Exported ${file}`, 'ok');
   }, [activeWorld, showToast]);
 
   const handleWorkspaceTabChange = useCallback((tab: WorkspaceTab) => {
@@ -716,6 +861,8 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingSafety, bridgeModalOpen, shortcutsOpen, selectedTargetId, workspaceTab, dataSource, handleToggleFault]);
 
+  const confirmedTargetCount = activeWorld.targets.filter((t) => t.dedupStatus === 'LOGGED').length;
+  const pendingTargetCount = activeWorld.targets.length - confirmedTargetCount;
   const newTargetCount = activeWorld.targets.filter((t) => t.dedupStatus === 'NEW').length;
 
   return (
@@ -724,7 +871,8 @@ export function App() {
       <TopStatusBar
         telemetry={activeWorld.telemetry}
         activeTab={workspaceTab}
-        targetCount={activeWorld.targets.length}
+        confirmedTargetCount={confirmedTargetCount}
+        pendingTargetCount={pendingTargetCount}
         newTargetCount={newTargetCount}
         dataSource={dataSource}
         liveBridge={liveBridge}
@@ -742,6 +890,8 @@ export function App() {
           }))
         }
         onOpenBridgeModal={() => setBridgeModalOpen(true)}
+        onConnectNativeLink={(cfg) => void handleConnectNativeLink(cfg)}
+        onDisconnectLink={handleDisconnectBridge}
         onOpenShortcuts={() => setShortcutsOpen(true)}
       />
 
@@ -819,6 +969,30 @@ export function App() {
         {workspaceTab === 'DIAGNOSTICS' && (
           <div className="h-full p-3 bg-[#121316]">
             <DiagnosticsPanel telemetry={activeWorld.telemetry} />
+          </div>
+        )}
+
+        {workspaceTab === 'PARAMETERS' && (
+          <div className="h-full p-3 bg-[#0b0e14]">
+            <ParametersPanel
+              dataSource={dataSource}
+              liveConnected={liveBridge.status === 'CONNECTED'}
+              onLogEvent={(severity, message) => {
+                setSimState((prev) => {
+                  const res = pushEvent(
+                    prev.events,
+                    prev.eventCounter,
+                    prev.simStartEpochMs,
+                    prev.telemetry.missionSec,
+                    severity,
+                    'MAVLINK',
+                    message
+                  );
+                  return { ...prev, events: res.events, eventCounter: res.counter };
+                });
+              }}
+              onToast={showToast}
+            />
           </div>
         )}
 
