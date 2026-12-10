@@ -7,6 +7,7 @@ use crate::mavlink_manager::{
 };
 use crate::param_manager::{FcParam, ParamChange, ParamManager, ParamWriteResult};
 use crate::radxa_bridge::{RadxaBridgeConfig, RadxaBridgeState};
+use crate::ssh_manager::SshManager;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,4 +207,48 @@ pub async fn reboot_fc(
     params: State<'_, ParamManager>,
 ) -> Result<CommandAckResult, String> {
     params.reboot_fc(&mavlink).await
+}
+
+#[tauri::command]
+pub async fn ssh_connect(
+    app: AppHandle,
+    ssh: State<'_, SshManager>,
+    host: String,
+    port: u16,
+    username: String,
+    password: Option<String>,
+    private_key_path: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<(), String> {
+    ssh.connect(app, host, port, username, password, private_key_path, cols, rows)
+        .await
+}
+
+#[tauri::command]
+pub async fn ssh_write(ssh: State<'_, SshManager>, data: String) -> Result<(), String> {
+    ssh.write(data)
+}
+
+#[tauri::command]
+pub async fn ssh_resize(ssh: State<'_, SshManager>, cols: u16, rows: u16) -> Result<(), String> {
+    ssh.resize(cols, rows)
+}
+
+#[tauri::command]
+pub async fn ssh_disconnect(ssh: State<'_, SshManager>) -> Result<(), String> {
+    ssh.disconnect();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_guided_global_waypoint(
+    mavlink: State<'_, MavlinkManager>,
+    lat: f64,
+    lon: f64,
+    alt_rel_m: f64,
+) -> Result<(), String> {
+    mavlink
+        .send_guided_global_waypoint(lat, lon, alt_rel_m as f32)
+        .await
 }

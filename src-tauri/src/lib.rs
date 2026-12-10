@@ -2,10 +2,12 @@ mod commands;
 mod mavlink_manager;
 mod param_manager;
 mod radxa_bridge;
+mod ssh_manager;
 
 use mavlink_manager::MavlinkManager;
 use param_manager::ParamManager;
 use radxa_bridge::RadxaBridgeState;
+use ssh_manager::SshManager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -15,6 +17,7 @@ pub fn run() {
         .manage(MavlinkManager::default())
         .manage(ParamManager::default())
         .manage(RadxaBridgeState::default())
+        .manage(SshManager::default())
         .invoke_handler(tauri::generate_handler![
             commands::list_serial_ports,
             commands::connect_link,
@@ -31,6 +34,11 @@ pub fn run() {
             commands::get_cached_params,
             commands::write_params,
             commands::reboot_fc,
+            commands::ssh_connect,
+            commands::ssh_write,
+            commands::ssh_resize,
+            commands::ssh_disconnect,
+            commands::send_guided_global_waypoint,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ROXX GCS");

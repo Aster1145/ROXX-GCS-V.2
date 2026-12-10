@@ -12,7 +12,7 @@ pub struct RadxaBridgeConfig {
 impl Default for RadxaBridgeConfig {
     fn default() -> Self {
         Self {
-            ws_url: "ws://192.168.10.2:8765".to_string(),
+            ws_url: "ws://192.168.0.10:8765".to_string(),
             reachable: false,
             last_status: "Standby (5 GHz companion link)".to_string(),
         }

@@ -56,6 +56,15 @@ export interface MavlinkTelemetryPayload {
   clip0: number;
   clip1: number;
   statusText: string | null;
+  lat: number | null;
+  lon: number | null;
+  altRelM: number | null;
+  gpsHeadingDeg: number | null;
+  fixType: number;
+  satellites: number;
+  homeLat: number | null;
+  homeLon: number | null;
+  homeAltM: number | null;
 }
 
 export interface IncomingTelemetryPatch {
@@ -96,6 +105,30 @@ export interface IncomingTelemetryPatch {
   oakdFps?: number;
   ambientLux?: number;
   statusText?: string;
+  detections?: LiveVisionDetection[];
+  globalPose?: {
+    lat?: number;
+    lon?: number;
+    altRelM?: number;
+    headingDeg?: number;
+    fixType?: number;
+    satellites?: number;
+  };
+  homePosition?: {
+    lat: number;
+    lon: number;
+    altM: number;
+  };
+}
+
+export interface LiveVisionDetection {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  label: string;
+  conf: number;
+  depthM?: number;
 }
 
 export function isTauriRuntime(): boolean {
@@ -162,6 +195,32 @@ export class TelemetryBridgeClient {
           ekfSourceSet: p.ekfSourceSet === 2 ? 2 : 1,
           vioActive: p.vioActive,
           linkQualityPct: p.linkQualityPct > 0 ? p.linkQualityPct : undefined,
+          globalPose:
+            p.lat !== null && p.lon !== null
+              ? {
+                  lat: p.lat,
+                  lon: p.lon,
+                  altRelM: p.altRelM ?? p.z,
+                  headingDeg: p.gpsHeadingDeg ?? p.headingDeg,
+                  fixType: p.fixType,
+                  satellites: p.satellites,
+                }
+              : p.fixType > 0 || p.satellites > 0
+                ? {
+                    altRelM: p.altRelM ?? p.z,
+                    headingDeg: p.gpsHeadingDeg ?? p.headingDeg,
+                    fixType: p.fixType,
+                    satellites: p.satellites,
+                  }
+                : undefined,
+          homePosition:
+            p.homeLat !== null && p.homeLon !== null
+              ? {
+                  lat: p.homeLat,
+                  lon: p.homeLon,
+                  altM: p.homeAltM ?? 0,
+                }
+              : undefined,
           rssiDbm: p.rssiDbm !== 0 ? p.rssiDbm : undefined,
           vibeX: p.vibeX,
           vibeY: p.vibeY,
@@ -274,6 +333,36 @@ export class TelemetryBridgeClient {
           if (typeof body.radxaTempC === 'number') patch.radxaTempC = body.radxaTempC;
           if (typeof body.oakdFps === 'number') patch.oakdFps = body.oakdFps;
           if (typeof body.ambientLux === 'number') patch.ambientLux = body.ambientLux;
+          if (Array.isArray(body.detections)) {
+            patch.detections = body.detections
+              .map((item: unknown): LiveVisionDetection | null => {
+                if (Array.isArray(item) && item.length >= 6) {
+                  return {
+                    x1: Number(item[0]),
+                    y1: Number(item[1]),
+                    x2: Number(item[2]),
+                    y2: Number(item[3]),
+                    label: String(item[4]),
+                    conf: Number(item[5]),
+                    depthM: item[6] !== undefined ? Number(item[6]) : undefined,
+                  };
+                }
+                if (item && typeof item === 'object') {
+                  const d = item as Record<string, unknown>;
+                  return {
+                    x1: Number(d.x1 ?? 0),
+                    y1: Number(d.y1 ?? 0),
+                    x2: Number(d.x2 ?? 0),
+                    y2: Number(d.y2 ?? 0),
+                    label: String(d.label ?? 'Target'),
+                    conf: Number(d.conf ?? d.confidence ?? 0),
+                    depthM: d.depthM !== undefined ? Number(d.depthM) : d.depth_m !== undefined ? Number(d.depth_m) : undefined,
+                  };
+                }
+                return null;
+              })
+              .filter((d: LiveVisionDetection | null): d is LiveVisionDetection => d !== null);
+          }
           callbacks.onPatch(patch);
         }
       } catch {
@@ -326,6 +415,11 @@ export class TelemetryBridgeClient {
   async sendNativeGuidedGoto(x: number, y: number, z: number): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke<void>('cmd_guided_goto', { x, y, z });
+  }
+
+  async sendNativeGuidedGlobalWaypoint(lat: number, lon: number, altRelM: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>('send_guided_global_waypoint', { lat, lon, altRelM });
   }
 
   async sendNativeEmergencyKill(): Promise<KillCommandResponse | null> {

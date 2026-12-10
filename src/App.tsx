@@ -7,7 +7,12 @@ import {
   clamp,
   isPointBlocked,
 } from './data/arena';
-import { TelemetryBridgeClient, isTauriRuntime, type IncomingTelemetryPatch } from './engine/liveBridge';
+import {
+  TelemetryBridgeClient,
+  isTauriRuntime,
+  type IncomingTelemetryPatch,
+  type LiveVisionDetection,
+} from './engine/liveBridge';
 import {
   createInitialSimState,
   pushEvent,
@@ -20,8 +25,11 @@ import type {
   DetectedTarget,
   FaultInjectionState,
   FlightMode,
+  GlobalPose,
   LiveBridgeConfig,
   MapViewMode,
+  NavMapMode,
+  NavMapModeSelection,
   SafetyActionType,
   SimScenario,
   VisionFeedMode,
@@ -30,10 +38,12 @@ import { exportMissionJson, exportTargetsCsv } from './utils/exportSnapshot';
 import { TopStatusBar, type WorkspaceTab } from './components/TopStatusBar';
 import { MissionControlStrip } from './components/MissionControlStrip';
 import { SlamMapCanvas } from './components/SlamMapCanvas';
+import { GpsEarthMap } from './components/GpsEarthMap';
 import { VisionPanel } from './components/VisionPanel';
 import { SpeedAltitudeGraph, type TelemetrySample } from './components/SpeedAltitudeGraph';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { ParametersPanel } from './components/ParametersPanel';
+import { RadxaTerminalPanel, TerminalDrawerToggle } from './components/RadxaTerminalPanel';
 import { BottomDock, type DockTab } from './components/BottomDock';
 import { BridgeConfigModal, SafetyConfirmModal, ShortcutsModal } from './components/Modals';
 
@@ -84,17 +94,26 @@ export function App() {
   const [pendingSafety, setPendingSafety] = useState<SafetyActionType | null>(null);
   const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [terminalDrawerOpen, setTerminalDrawerOpen] = useState(false);
   const [toast, setToast] = useState<ToastNotice | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const [liveBridge, setLiveBridge] = useState<LiveBridgeConfig>({
-    url: 'ws://192.168.10.10:9090',
+    url: 'ws://192.168.0.10:9090',
     protocol: 'rosbridge_v2',
     status: 'DISCONNECTED',
     rxHz: 0,
     rxTotal: 0,
     lastError: null,
   });
+  const [cameraStreamUrl, setCameraStreamUrl] = useState(
+    'http://192.168.0.10:8080/stream?topic=/oak/annotated'
+  );
+  const [liveDetections, setLiveDetections] = useState<LiveVisionDetection[]>([]);
+  const [navMapSelection, setNavMapSelection] = useState<NavMapModeSelection>('auto');
+  const [simGpsActive, setSimGpsActive] = useState(false);
+  const [lastKnownGlobalPose, setLastKnownGlobalPose] = useState<GlobalPose | null>(null);
+  const [globalTrail, setGlobalTrail] = useState<Array<[number, number]>>([]);
   const bridgeClientRef = useRef<TelemetryBridgeClient | null>(null);
   if (!bridgeClientRef.current) {
     bridgeClientRef.current = new TelemetryBridgeClient();
@@ -184,6 +203,88 @@ export function App() {
     return simState;
   }, [dataSource, replaySec, faults, replayVerifiedIds, simState, liveBridge]);
 
+  // Effective GPS / GPS-Denied Pose & Mode Resolution
+  const effectiveGlobalPose = useMemo<GlobalPose | null>(() => {
+    const liveGp = activeWorld.telemetry.globalPose;
+    if (liveGp && (liveGp.lat !== 0 || liveGp.lon !== 0) && liveGp.fixType >= 2) {
+      return liveGp;
+    }
+    if (simGpsActive) {
+      const originLat = 12.9716;
+      const originLon = 77.5946;
+      const dLat = activeWorld.telemetry.pose.y / 111111;
+      const dLon = activeWorld.telemetry.pose.x / (111111 * Math.cos((originLat * Math.PI) / 180));
+      const headingDeg =
+        ((90 - (activeWorld.telemetry.pose.yawRad * 180) / Math.PI) % 360 + 360) % 360;
+      return {
+        lat: originLat + dLat,
+        lon: originLon + dLon,
+        altRelM: activeWorld.telemetry.pose.z,
+        headingDeg,
+        fixType: 3,
+        satellites: 14,
+      };
+    }
+    return null;
+  }, [activeWorld.telemetry.globalPose, activeWorld.telemetry.pose, simGpsActive]);
+
+  const effectiveHomePosition = useMemo(() => {
+    if (activeWorld.telemetry.homePosition) return activeWorld.telemetry.homePosition;
+    if (simGpsActive) return { lat: 12.9716, lon: 77.5946, altM: 920 };
+    return null;
+  }, [activeWorld.telemetry.homePosition, simGpsActive]);
+
+  useEffect(() => {
+    if (!effectiveGlobalPose) return;
+    setLastKnownGlobalPose(effectiveGlobalPose);
+    setGlobalTrail((prev) => {
+      const last = prev[prev.length - 1];
+      if (
+        last &&
+        Math.abs(last[0] - effectiveGlobalPose.lon) < 0.000002 &&
+        Math.abs(last[1] - effectiveGlobalPose.lat) < 0.000002
+      ) {
+        return prev;
+      }
+      return [...prev.slice(-399), [effectiveGlobalPose.lon, effectiveGlobalPose.lat]];
+    });
+  }, [effectiveGlobalPose]);
+
+  const activeNavMapMode: NavMapMode = useMemo(() => {
+    if (navMapSelection !== 'auto') return navMapSelection;
+    return effectiveGlobalPose && effectiveGlobalPose.fixType >= 3 ? 'gps-earth' : 'gps-denied';
+  }, [navMapSelection, effectiveGlobalPose]);
+
+  const handleSendGuidedGlobalWaypoint = useCallback(
+    (lat: number, lon: number, altRelM: number) => {
+      setSimState((prev) => {
+        const res = pushEvent(
+          prev.events,
+          prev.eventCounter,
+          prev.simStartEpochMs,
+          prev.telemetry.missionSec,
+          'INFO',
+          'MAVLINK',
+          `GUIDED Global Waypoint -> ${lat.toFixed(6)}, ${lon.toFixed(6)} @ ${altRelM.toFixed(1)}m`
+        );
+        return { ...prev, events: res.events, eventCounter: res.counter };
+      });
+      if (dataSource === 'LIVE' && isTauriRuntime()) {
+        void bridgeClientRef.current
+          ?.sendNativeGuidedGlobalWaypoint(lat, lon, altRelM)
+          .then(() => {
+            showToast(`Sent GUIDED target (${lat.toFixed(5)}, ${lon.toFixed(5)})`, 'ok');
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Failed to send GUIDED target', 'crit');
+          });
+      } else {
+        showToast(`Sim GUIDED Global Target -> ${lat.toFixed(5)}, ${lon.toFixed(5)} @ ${altRelM.toFixed(1)}m`, 'info');
+      }
+    },
+    [dataSource, showToast]
+  );
+
   // Rolling Speed & Altitude graph buffer
   useEffect(() => {
     const t = activeWorld.telemetry;
@@ -198,6 +299,9 @@ export function App() {
   }, [activeWorld.telemetry]);
 
   const applyLivePatch = useCallback((patch: IncomingTelemetryPatch) => {
+    if (patch.detections !== undefined) {
+      setLiveDetections(patch.detections);
+    }
     setSimState((prev) => {
       const t = prev.telemetry;
       const nextPose = {
@@ -254,6 +358,17 @@ export function App() {
         telemetry: {
           ...t,
           pose: nextPose,
+          globalPose: patch.globalPose
+            ? {
+                lat: patch.globalPose.lat ?? t.globalPose?.lat ?? 0,
+                lon: patch.globalPose.lon ?? t.globalPose?.lon ?? 0,
+                altRelM: patch.globalPose.altRelM ?? t.globalPose?.altRelM ?? nextPose.z,
+                headingDeg: patch.globalPose.headingDeg ?? t.globalPose?.headingDeg ?? 0,
+                fixType: patch.globalPose.fixType ?? t.globalPose?.fixType ?? 0,
+                satellites: patch.globalPose.satellites ?? t.globalPose?.satellites ?? 0,
+              }
+            : t.globalPose,
+          homePosition: patch.homePosition ?? t.homePosition,
           flightMode: patch.flightMode ?? t.flightMode,
           armState: patch.armed === undefined ? t.armState : patch.armed ? 'ARMED' : 'DISARMED',
           navSource: nextNav,
@@ -346,10 +461,15 @@ export function App() {
       baud?: number;
       udpAddress?: string;
       radxaUrl?: string;
+      streamUrl?: string;
     }) => {
+      if (cfg.streamUrl !== undefined) {
+        setCameraStreamUrl(cfg.streamUrl.trim());
+      }
       if (cfg.mode === 'simulation') {
         const nextScenario = cfg.simScenario ?? simScenarioRef.current;
         bridgeClientRef.current?.disconnect();
+        setLiveDetections([]);
         setLiveBridge((prev) => ({ ...prev, status: 'DISCONNECTED', rxHz: 0, lastError: null }));
         setSimScenario(nextScenario);
         setDataSource('SIMULATION');
@@ -942,52 +1062,127 @@ export function App() {
       {/* 3. Full-Bleed Interactive Stage */}
       <main className="relative flex-1 min-h-0 overflow-hidden">
         {workspaceTab === 'OVERVIEW' && (
-          <>
-            <SlamMapCanvas
-              telemetry={activeWorld.telemetry}
-              trajectory={activeWorld.trajectory}
-              waypoints={activeWorld.waypoints}
-              targets={activeWorld.targets}
-              discoveredGrid={activeWorld.discoveredGrid}
-              costmapGrid={activeWorld.costmapGrid}
-              plannedPath={activeWorld.plannedPath}
-              scanRays={activeWorld.scanRays}
-              viewMode={mapView}
-              selectedTargetId={selectedTargetId}
-              showCostmap={showCostmap}
-              showWaypoints={showWaypoints}
-              showFov={showFov}
-              onViewModeChange={setMapView}
-              onSelectTarget={setSelectedTargetId}
-              onAcknowledgeTarget={handleAcknowledgeTarget}
-              onSetGuidedGoal={handleSetGuidedGoal}
-            />
+          <div className="flex h-full flex-col">
+            <div className="relative flex-1 min-h-0 overflow-hidden">
+              {/* GPS-Denied (SLAM) / AUTO / GPS Earth (SAT) Mode Switcher */}
+              <div className="pointer-events-auto absolute top-3 left-[256px] z-20 inline-flex items-center rounded-lg border border-white/[0.1] bg-[#13151a]/92 p-0.5 shadow-xl backdrop-blur-md text-[10.5px]">
+                {(
+                  [
+                    { id: 'gps-denied', label: 'GPS-DENIED (SLAM)' },
+                    { id: 'auto', label: 'AUTO' },
+                    { id: 'gps-earth', label: 'GPS EARTH (SAT)' },
+                  ] as const
+                ).map((opt) => {
+                  const selected = navMapSelection === opt.id;
+                  const isActiveAutoTarget =
+                    navMapSelection === 'auto' &&
+                    ((opt.id === 'gps-denied' && activeNavMapMode === 'gps-denied') ||
+                      (opt.id === 'gps-earth' && activeNavMapMode === 'gps-earth'));
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setNavMapSelection(opt.id)}
+                      className={`px-2.5 py-1 rounded-md font-semibold tracking-tight transition-colors ${
+                        selected
+                          ? opt.id === 'gps-earth'
+                            ? 'bg-sky-500/25 text-sky-200 border border-sky-500/45'
+                            : opt.id === 'gps-denied'
+                              ? 'bg-[#e59a6e] text-[#17191d]'
+                              : 'bg-white/[0.14] text-white'
+                          : isActiveAutoTarget
+                            ? 'text-emerald-300'
+                            : 'text-[#8c929c] hover:text-zinc-100'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
 
-            {/* Floating Left HUD Column: Altitude + Live OAK-D Camera + Stacked Telemetry */}
-            <div className="pointer-events-none absolute top-3 left-3 bottom-3 z-10 flex flex-col justify-between overflow-y-auto">
-              <VisionPanel
-                telemetry={activeWorld.telemetry}
-                targets={activeWorld.targets}
-                feedMode={visionFeed}
-                onFeedModeChange={setVisionFeed}
-              />
+              {activeNavMapMode === 'gps-denied' ? (
+                <SlamMapCanvas
+                  telemetry={activeWorld.telemetry}
+                  trajectory={activeWorld.trajectory}
+                  waypoints={activeWorld.waypoints}
+                  targets={activeWorld.targets}
+                  discoveredGrid={activeWorld.discoveredGrid}
+                  costmapGrid={activeWorld.costmapGrid}
+                  plannedPath={activeWorld.plannedPath}
+                  scanRays={activeWorld.scanRays}
+                  viewMode={mapView}
+                  selectedTargetId={selectedTargetId}
+                  showCostmap={showCostmap}
+                  showWaypoints={showWaypoints}
+                  showFov={showFov}
+                  onViewModeChange={setMapView}
+                  onSelectTarget={setSelectedTargetId}
+                  onAcknowledgeTarget={handleAcknowledgeTarget}
+                  onSetGuidedGoal={handleSetGuidedGoal}
+                />
+              ) : (
+                <GpsEarthMap
+                  telemetry={activeWorld.telemetry}
+                  globalPose={effectiveGlobalPose}
+                  lastKnownGlobalPose={lastKnownGlobalPose}
+                  homePosition={effectiveHomePosition}
+                  globalTrail={globalTrail}
+                  simGpsActive={simGpsActive}
+                  onToggleSimGps={() => setSimGpsActive((v) => !v)}
+                  onSwitchToSlam={() => setNavMapSelection('gps-denied')}
+                  onSendGuidedGlobalWaypoint={handleSendGuidedGlobalWaypoint}
+                />
+              )}
+
+              {/* Floating Left HUD Column: Altitude + Live OAK-D Camera + Stacked Telemetry */}
+              <div className="pointer-events-none absolute top-3 left-3 bottom-3 z-10 flex flex-col justify-between overflow-y-auto">
+                <VisionPanel
+                  telemetry={activeWorld.telemetry}
+                  targets={activeWorld.targets}
+                  feedMode={visionFeed}
+                  onFeedModeChange={setVisionFeed}
+                  dataSource={dataSource}
+                  liveConnected={liveBridge.status === 'CONNECTED'}
+                  streamUrl={cameraStreamUrl}
+                  liveDetections={liveDetections}
+                />
+              </div>
+
+              {/* Floating Bottom-Center Toggle for Collapsible Radxa SSH Drawer */}
+              <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-10 hidden md:block">
+                <TerminalDrawerToggle
+                  open={terminalDrawerOpen}
+                  onClick={() => setTerminalDrawerOpen((v) => !v)}
+                />
+              </div>
+
+              {/* Floating Bottom-Right HUD: Speed & Altitude Graph + Coordinate Footer */}
+              <div className="pointer-events-none hidden sm:block absolute bottom-3 right-3 z-10">
+                <SpeedAltitudeGraph
+                  samples={telemetryHistory}
+                  x={activeWorld.telemetry.pose.x}
+                  y={activeWorld.telemetry.pose.y}
+                  z={activeWorld.telemetry.pose.z}
+                  navLabel={
+                    activeWorld.telemetry.navSource === 'FLOW_TOF_FALLBACK'
+                      ? 'EKF3 Flow + ToF'
+                      : 'EKF3 OAK-D VIO'
+                  }
+                />
+              </div>
             </div>
 
-            {/* Floating Bottom-Right HUD: Speed & Altitude Graph + Coordinate Footer */}
-            <div className="pointer-events-none hidden sm:block absolute bottom-3 right-3 z-10">
-              <SpeedAltitudeGraph
-                samples={telemetryHistory}
-                x={activeWorld.telemetry.pose.x}
-                y={activeWorld.telemetry.pose.y}
-                z={activeWorld.telemetry.pose.z}
-                navLabel={
-                  activeWorld.telemetry.navSource === 'FLOW_TOF_FALLBACK'
-                    ? 'EKF3 Flow + ToF'
-                    : 'EKF3 OAK-D VIO'
-                }
-              />
-            </div>
-          </>
+            {terminalDrawerOpen && (
+              <div className="h-[290px] shrink-0 border-t border-white/[0.08] bg-[#0b0e14] p-2 z-20">
+                <RadxaTerminalPanel
+                  dataSource={dataSource}
+                  compact
+                  onCloseDrawer={() => setTerminalDrawerOpen(false)}
+                />
+              </div>
+            )}
+          </div>
         )}
 
         {workspaceTab === 'DIAGNOSTICS' && (
@@ -1017,6 +1212,12 @@ export function App() {
               }}
               onToast={showToast}
             />
+          </div>
+        )}
+
+        {workspaceTab === 'TERMINAL' && (
+          <div className="h-full p-3 bg-[#0b0e14]">
+            <RadxaTerminalPanel dataSource={dataSource} />
           </div>
         )}
 

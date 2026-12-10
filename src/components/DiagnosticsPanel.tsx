@@ -305,17 +305,36 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ telemetry })
               <span>NVMe Free {compute.diskFreeGb} GB</span>
             </div>
 
+            <div className="gcs-recess rounded p-2 space-y-1 text-[9.5px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">SoC</span>
+                <span className="text-slate-100 text-right">Qualcomm QCS6490 (8-Core Kryo 670)</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">AI / VPU</span>
+                <span className="text-slate-100 text-right">Hexagon NPU + OAK-D Lite Myriad X VPU</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Link</span>
+                <span className="text-slate-100 text-right">Wi-Fi 6 (5 GHz Offline LAN) + UART 921600</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Camera Interface</span>
+                <span className="text-slate-100 text-right">OAK-D Lite (USB 3.1 Port)</span>
+              </div>
+            </div>
+
             <div className="gcs-recess rounded p-2 space-y-1.5">
               <div>
                 <div className="flex justify-between mb-0.5">
-                  <span className="text-slate-400">CPU Load (8-Core)</span>
+                  <span className="text-slate-400">CPU Load (8-Core Kryo 670)</span>
                   <span className="text-slate-100 font-semibold">{compute.cpuPct}%</span>
                 </div>
                 <MeterBar pct={compute.cpuPct} tone={compute.cpuPct > 85 ? 'amber' : 'cyan'} />
               </div>
               <div>
                 <div className="flex justify-between mb-0.5">
-                  <span className="text-slate-400">RKNN NPU Load</span>
+                  <span className="text-slate-400">Hexagon NPU Load</span>
                   <span className="text-slate-100 font-semibold">{compute.npuPct}%</span>
                 </div>
                 <MeterBar pct={compute.npuPct} tone="blue" />
@@ -349,7 +368,7 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ telemetry })
                 )}
               </div>
               {[
-                { label: 'Radxa SoC', temp: compute.socTempC },
+                { label: 'QCS6490 SoC', temp: compute.socTempC },
                 { label: 'Myriad X VPU', temp: compute.vpuTempC },
                 { label: 'NVMe SSD', temp: compute.nvmeTempC },
               ].map((item) => (

@@ -191,7 +191,7 @@ function buildCompute(missionSec: number, thermalSpike: boolean, oakdDrop: boole
   const vpuThrottling = vpuTempC >= 75.0;
 
   return {
-    boardName: 'Radxa Rock 5B (RK3588)',
+    boardName: 'Radxa Dragon Q6A (QCS6490)',
     osLabel: 'Ubuntu 22.04 · ROS 2 Humble',
     cpuPct,
     npuPct,
@@ -475,7 +475,7 @@ export function createInitialSimState(_startFresh = false, scenario: SimScenario
       activeWaypointId: null,
       guidedGoal: null,
       links: {
-        companion: { id: 'companion', label: 'COMP', hardware: 'Radxa Rock 5B', protocol: 'ROS 2 / WS', connected: true, degraded: false, latencyMs: 11, rateHz: 50 },
+        companion: { id: 'companion', label: 'COMP', hardware: 'Radxa Dragon Q6A', protocol: 'ROS 2 / WS', connected: true, degraded: false, latencyMs: 11, rateHz: 50 },
         fc: { id: 'fc', label: 'FC', hardware: 'Zerodrag Strix H7', protocol: 'MAVLink 2 (921600)', connected: true, degraded: false, latencyMs: 6, rateHz: 400 },
         oakd: { id: 'oakd', label: 'OAK-D', hardware: 'Luxonis OAK-D Lite', protocol: 'USB3 / Myriad X', connected: true, degraded: false, latencyMs: 18, rateHz: 30 },
       },
@@ -1257,7 +1257,7 @@ export function sampleReplayState(secRaw: number, faults: FaultInjectionState): 
       activeWaypointId: p.wp,
       guidedGoal: null,
       links: {
-        companion: { id: 'companion', label: 'COMP', hardware: 'Radxa Rock 5B', protocol: 'MCAP Replay', connected: true, degraded: false, latencyMs: 4, rateHz: 50 },
+        companion: { id: 'companion', label: 'COMP', hardware: 'Radxa Dragon Q6A', protocol: 'MCAP Replay', connected: true, degraded: false, latencyMs: 4, rateHz: 50 },
         fc: { id: 'fc', label: 'FC', hardware: 'Zerodrag Strix H7', protocol: 'MAVLink 2 Log', connected: true, degraded: false, latencyMs: 2, rateHz: 400 },
         oakd: { id: 'oakd', label: 'OAK-D', hardware: 'Luxonis OAK-D Lite', protocol: 'Stereo Replay', connected: !faults.oakdLinkDrop, degraded: navSource === 'FLOW_TOF_FALLBACK', latencyMs: 12, rateHz: 30 },
       },

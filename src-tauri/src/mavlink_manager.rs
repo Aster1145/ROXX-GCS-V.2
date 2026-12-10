@@ -7,7 +7,7 @@ use std::time::Duration;
 use mavlink::dialects::ardupilotmega::{
     self, MavAutopilot, MavCmd, MavDataStream, MavFrame, MavMessage, MavModeFlag, MavResult,
     MavState, MavType, COMMAND_LONG_DATA, HEARTBEAT_DATA, REQUEST_DATA_STREAM_DATA,
-    SET_POSITION_TARGET_LOCAL_NED_DATA,
+    SET_POSITION_TARGET_GLOBAL_INT_DATA, SET_POSITION_TARGET_LOCAL_NED_DATA,
 };
 use mavlink::{AsyncConnection, AsyncMavConnection, MavHeader};
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,15 @@ pub struct MavlinkTelemetryPayload {
     pub clip0: u32,
     pub clip1: u32,
     pub status_text: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub alt_rel_m: Option<f32>,
+    pub gps_heading_deg: Option<f32>,
+    pub fix_type: u8,
+    pub satellites: u8,
+    pub home_lat: Option<f64>,
+    pub home_lon: Option<f64>,
+    pub home_alt_m: Option<f32>,
 }
 
 struct ActiveMavlink {
@@ -464,6 +473,60 @@ impl MavlinkManager {
             .map_err(|e| format!("Guided setpoint send failed: {e}"))
     }
 
+    pub async fn send_guided_global_waypoint(
+        &self,
+        lat: f64,
+        lon: f64,
+        alt_rel_m: f32,
+    ) -> Result<(), String> {
+        let (conn, sys, comp) = {
+            let guard = self.active.lock().await;
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| "No active MAVLink connection".to_string())?;
+            (
+                Arc::clone(&active.conn),
+                active.target_sys.load(Ordering::Acquire),
+                active.target_comp.load(Ordering::Acquire),
+            )
+        };
+
+        let msg = MavMessage::SET_POSITION_TARGET_GLOBAL_INT(SET_POSITION_TARGET_GLOBAL_INT_DATA {
+            time_boot_ms: 0,
+            lat_int: (lat * 1e7).round() as i32,
+            lon_int: (lon * 1e7).round() as i32,
+            alt: alt_rel_m,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            afx: 0.0,
+            afy: 0.0,
+            afz: 0.0,
+            yaw: 0.0,
+            yaw_rate: 0.0,
+            type_mask: ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_VX_IGNORE
+                | ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_VY_IGNORE
+                | ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_VZ_IGNORE
+                | ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_AX_IGNORE
+                | ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_AY_IGNORE
+                | ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_AZ_IGNORE
+                | ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_YAW_IGNORE
+                | ardupilotmega::PositionTargetTypemask::POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE,
+            target_system: sys,
+            target_component: comp,
+            coordinate_frame: MavFrame::MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+        });
+        let header = MavHeader {
+            system_id: 255,
+            component_id: 190,
+            sequence: 0,
+        };
+        conn.send(&header, &msg)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("Global guided setpoint send failed: {e}"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_message(
         _app: &AppHandle,
@@ -602,6 +665,41 @@ impl MavlinkManager {
                 st.link_quality_pct = lq;
                 st.rssi_dbm = -(130 - (radio.rssi as i16 / 2));
                 dirty.store(true, Ordering::Release);
+            }
+            MavMessage::GLOBAL_POSITION_INT(gp) => {
+                let mut st = state.write().await;
+                if gp.lat != 0 || gp.lon != 0 {
+                    st.lat = Some(gp.lat as f64 / 1e7);
+                    st.lon = Some(gp.lon as f64 / 1e7);
+                }
+                st.alt_rel_m = Some(gp.relative_alt as f32 / 1000.0);
+                if gp.hdg != u16::MAX {
+                    st.gps_heading_deg = Some(gp.hdg as f32 / 100.0);
+                }
+                dirty.store(true, Ordering::Release);
+            }
+            MavMessage::GPS_RAW_INT(gps) => {
+                let mut st = state.write().await;
+                st.fix_type = gps.fix_type as u8;
+                st.satellites = if gps.satellites_visible == u8::MAX {
+                    0
+                } else {
+                    gps.satellites_visible
+                };
+                if st.lat.is_none() && (gps.lat != 0 || gps.lon != 0) && (gps.fix_type as u8) >= 2 {
+                    st.lat = Some(gps.lat as f64 / 1e7);
+                    st.lon = Some(gps.lon as f64 / 1e7);
+                }
+                dirty.store(true, Ordering::Release);
+            }
+            MavMessage::HOME_POSITION(home) => {
+                if home.latitude != 0 || home.longitude != 0 {
+                    let mut st = state.write().await;
+                    st.home_lat = Some(home.latitude as f64 / 1e7);
+                    st.home_lon = Some(home.longitude as f64 / 1e7);
+                    st.home_alt_m = Some(home.altitude as f32 / 1000.0);
+                    dirty.store(true, Ordering::Release);
+                }
             }
             MavMessage::VIBRATION(vibe) => {
                 let mut st = state.write().await;

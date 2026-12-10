@@ -310,7 +310,7 @@ export const MissionControlStrip: React.FC<MissionControlStripProps> = ({
               {/* Col 3 */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#8c929c]">Radxa 5B</span>
+                  <span className="text-[#8c929c]">Dragon Q6A</span>
                   <div className="gcs-field rounded-md px-2.5 py-1 text-[#e8eaed] w-[136px] tabular-nums flex justify-between">
                     <span>CPU {compute.cpuPct}%</span>
                     <span className={compute.thermalThrottling ? 'text-red-400' : 'text-[#8c929c]'}>

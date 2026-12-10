@@ -265,6 +265,24 @@ export interface LiveBridgeConfig {
   lastError: string | null;
 }
 
+export type NavMapMode = 'gps-denied' | 'gps-earth';
+export type NavMapModeSelection = 'auto' | NavMapMode;
+
+export interface GlobalPose {
+  lat: number;
+  lon: number;
+  altRelM: number;
+  headingDeg: number;
+  fixType: number;
+  satellites: number;
+}
+
+export interface HomeGlobalPosition {
+  lat: number;
+  lon: number;
+  altM: number;
+}
+
 export interface TelemetrySnapshot {
   missionId: string;
   vehicleName: string;
@@ -281,6 +299,8 @@ export interface TelemetrySnapshot {
     oakd: NodeLinkStatus;
   };
   pose: DronePose;
+  globalPose?: GlobalPose | null;
+  homePosition?: HomeGlobalPosition | null;
   home: { x: number; y: number; z: number };
   distFromHomeM: number;
   pathLengthM: number;

@@ -20,13 +20,18 @@ import {
   isInsideLowTextureZone,
   normalizeAngle,
 } from '../data/arena';
-import type { DetectedTarget, TelemetrySnapshot, VisionFeedMode } from '../types/gcs';
+import type { DataSourceMode, DetectedTarget, TelemetrySnapshot, VisionFeedMode } from '../types/gcs';
+import type { LiveVisionDetection } from '../engine/liveBridge';
 
 interface VisionPanelProps {
   telemetry: TelemetrySnapshot;
   targets: DetectedTarget[];
   feedMode: VisionFeedMode;
   onFeedModeChange: (mode: VisionFeedMode) => void;
+  dataSource?: DataSourceMode;
+  liveConnected?: boolean;
+  streamUrl?: string;
+  liveDetections?: LiveVisionDetection[];
 }
 
 const FEED_TABS: Array<{ id: VisionFeedMode; label: string }> = [
@@ -60,11 +65,20 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
   targets,
   feedMode,
   onFeedModeChange,
+  dataSource = 'SIMULATION',
+  liveConnected = false,
+  streamUrl = '',
+  liveDetections = [],
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [showBoxes, setShowBoxes] = useState(true);
   const [showFeaturesOverlay, setShowFeaturesOverlay] = useState(true);
+  const [streamError, setStreamError] = useState(false);
+
+  useEffect(() => {
+    setStreamError(false);
+  }, [streamUrl, liveConnected, dataSource]);
 
   const stateRef = useRef({
     telemetry,
@@ -712,6 +726,13 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
   const { perception, navSource, pose } = telemetry;
   const isFallback = navSource === 'FLOW_TOF_FALLBACK';
   const hdg = Math.round(headingDegFromYaw(pose.yawRad));
+  const cleanStreamUrl = streamUrl.trim();
+  const isLiveStreamActive =
+    dataSource === 'LIVE' &&
+    liveConnected &&
+    cleanStreamUrl.length > 0 &&
+    !streamError &&
+    feedMode !== 'FLOW_TOF';
 
   const feedHeaderLabel =
     feedMode === 'STEREO_DEPTH'
@@ -722,7 +743,7 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
           ? isFallback
             ? 'FLOW · ACTIVE'
             : 'FLOW · STBY'
-          : 'OAK-D RGB · YOLO';
+          : 'OAK-D RGB';
 
   return (
     <div className="flex flex-col gap-2 w-[232px] select-none pointer-events-auto">
@@ -745,26 +766,84 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
           )}
         </div>
 
-        {/* Live Raycasted Camera Viewport */}
+        {/* Live Raycasted Camera Viewport or Live MJPEG Stream */}
         <div
           ref={containerRef}
           className="relative h-[138px] w-full rounded-lg bg-[#0d0f12] overflow-hidden border border-white/[0.08]"
         >
-          <canvas ref={canvasRef} className="w-full h-full block" />
+          {isLiveStreamActive && (
+            <img
+              src={cleanStreamUrl}
+              alt="OAK-D Lite Live Stream"
+              onError={() => setStreamError(true)}
+              className="w-full h-full object-contain bg-[#070a0f]"
+            />
+          )}
+
+          {isLiveStreamActive && showBoxes && liveDetections.length > 0 && (
+            <div className="pointer-events-none absolute inset-0">
+              {liveDetections.map((det, idx) => {
+                const isNorm = det.x2 <= 1.05 && det.y2 <= 1.05;
+                const leftPct = clamp(isNorm ? det.x1 * 100 : (det.x1 / 640) * 100, 0, 100);
+                const topPct = clamp(isNorm ? det.y1 * 100 : (det.y1 / 480) * 100, 0, 100);
+                const widthPct = clamp(
+                  (isNorm ? det.x2 * 100 : (det.x2 / 640) * 100) - leftPct,
+                  2,
+                  100 - leftPct,
+                );
+                const heightPct = clamp(
+                  (isNorm ? det.y2 * 100 : (det.y2 / 480) * 100) - topPct,
+                  2,
+                  100 - topPct,
+                );
+                return (
+                  <div
+                    key={`${det.label}-${idx}`}
+                    style={{
+                      left: `${leftPct}%`,
+                      top: `${topPct}%`,
+                      width: `${widthPct}%`,
+                      height: `${heightPct}%`,
+                    }}
+                    className="absolute border border-emerald-400 bg-emerald-500/10"
+                  >
+                    <span className="absolute -top-4 left-0 whitespace-nowrap rounded bg-emerald-500/90 px-1 text-[8px] font-mono font-bold text-[#07100c]">
+                      {det.label} {Math.round(det.conf * (det.conf <= 1 ? 100 : 1))}%
+                      {det.depthM !== undefined ? ` · ${det.depthM.toFixed(1)}m` : ''}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <canvas ref={canvasRef} className={isLiveStreamActive ? 'hidden' : 'w-full h-full block'} />
 
           {/* Clean non-overlapping top overlay header bar */}
-          <div className="absolute top-0 inset-x-0 px-1.5 py-1 bg-[#0b0d10]/80 backdrop-blur-sm border-b border-white/[0.06] flex items-center justify-between gap-2">
-            <span
-              className={`shrink-0 font-mono text-[9px] font-semibold tracking-tight truncate max-w-[112px] ${
-                perception.vioStatus === 'LOST' ? 'text-amber-300' : 'text-[#d5d8de]'
-              }`}
-              title={`${feedHeaderLabel} · ${perception.modelName}`}
-            >
-              {feedHeaderLabel}
-            </span>
+          <div className="absolute top-0 inset-x-0 px-1.5 py-1 bg-[#0b0d10]/80 backdrop-blur-sm border-b border-white/[0.06] flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1 min-w-0">
+              <span
+                className={`shrink-0 font-mono text-[8.5px] font-semibold tracking-tight truncate max-w-[74px] ${
+                  perception.vioStatus === 'LOST' ? 'text-amber-300' : 'text-[#d5d8de]'
+                }`}
+                title={`${feedHeaderLabel} · ${perception.modelName}`}
+              >
+                {feedHeaderLabel}
+              </span>
+              <span
+                className={`shrink-0 rounded px-1 py-0.5 font-mono text-[7.5px] font-semibold tracking-tight ${
+                  isLiveStreamActive
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    : 'bg-white/[0.06] text-[#9ba1ab] border border-white/[0.08]'
+                }`}
+                title={isLiveStreamActive ? `Streaming ${cleanStreamUrl}` : 'Simulated OAK-D Lite feed'}
+              >
+                {isLiveStreamActive ? 'LIVE STREAM' : 'SIMULATED'}
+              </span>
+            </div>
 
             <div className="flex items-center gap-1 shrink-0">
-              <span className="shrink-0 font-mono text-[9px] tabular-nums text-[#9ba1ab]">
+              <span className="shrink-0 font-mono text-[8.5px] tabular-nums text-[#9ba1ab]">
                 {perception.fps.toFixed(0)} FPS
               </span>
               {(feedMode === 'RGB_AI' || feedMode === 'STEREO_DEPTH') && telemetry.links.oakd.connected && (

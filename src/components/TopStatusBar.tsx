@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Terminal,
   Usb,
   Users,
   Wifi,
@@ -31,7 +32,7 @@ import type {
   TelemetrySnapshot,
 } from '../types/gcs';
 
-export type WorkspaceTab = 'OVERVIEW' | 'TARGETS' | 'DIAGNOSTICS' | 'LOGBOOK' | 'PARAMETERS';
+export type WorkspaceTab = 'OVERVIEW' | 'TARGETS' | 'DIAGNOSTICS' | 'LOGBOOK' | 'PARAMETERS' | 'TERMINAL';
 
 interface TopStatusBarProps {
   telemetry: TelemetrySnapshot;
@@ -55,6 +56,7 @@ interface TopStatusBarProps {
     baud?: number;
     udpAddress?: string;
     radxaUrl?: string;
+    streamUrl?: string;
   }) => void;
   onDisconnectLink: () => void;
   onOpenShortcuts: () => void;
@@ -93,7 +95,8 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   const [selectedPort, setSelectedPort] = useState('');
   const [baud, setBaud] = useState(57600);
   const [udpAddress, setUdpAddress] = useState('udpin:0.0.0.0:14550');
-  const [radxaUrl, setRadxaUrl] = useState('ws://192.168.10.2:8765');
+  const [radxaUrl, setRadxaUrl] = useState('ws://192.168.0.10:8765');
+  const [streamUrl, setStreamUrl] = useState('http://192.168.0.10:8080/stream?topic=/oak/annotated');
 
   const powerRef = useRef<HTMLDivElement>(null);
   const linkRef = useRef<HTMLDivElement>(null);
@@ -146,6 +149,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
     { id: 'DIAGNOSTICS', label: 'Diagnostics', icon: <Activity className="h-3.5 w-3.5" /> },
     { id: 'LOGBOOK', label: 'Logbook', icon: <BookOpen className="h-3.5 w-3.5" /> },
     { id: 'PARAMETERS', label: 'Parameters', icon: <SlidersHorizontal className="h-3.5 w-3.5" /> },
+    { id: 'TERMINAL', label: 'Terminal', icon: <Terminal className="h-3.5 w-3.5" /> },
   ];
 
   const sourceLabel =
@@ -391,13 +395,26 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
 
                 <div className="space-y-1">
                   <label className="block text-[10.5px] text-[#8c929c]">
-                    Radxa 5B Companion Stream (5 GHz)
+                    Radxa Dragon Q6A Stream (5 GHz WS)
                   </label>
                   <input
                     type="text"
                     value={radxaUrl}
                     onChange={(e) => setRadxaUrl(e.target.value)}
-                    placeholder="ws://192.168.10.2:8765"
+                    placeholder="ws://192.168.0.10:8765"
+                    className="w-full rounded-md bg-[#121316] border border-white/[0.08] px-2.5 py-1.5 font-mono text-[11px] text-[#e8eaed]"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-[10.5px] text-[#8c929c]">
+                    OAK-D Lite MJPEG Video URL
+                  </label>
+                  <input
+                    type="text"
+                    value={streamUrl}
+                    onChange={(e) => setStreamUrl(e.target.value)}
+                    placeholder="http://192.168.0.10:8080/stream?topic=/oak/annotated"
                     className="w-full rounded-md bg-[#121316] border border-white/[0.08] px-2.5 py-1.5 font-mono text-[11px] text-[#e8eaed]"
                   />
                 </div>
@@ -425,6 +442,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
                         baud,
                         udpAddress,
                         radxaUrl,
+                        streamUrl,
                       });
                       setLinkOpen(false);
                     }}

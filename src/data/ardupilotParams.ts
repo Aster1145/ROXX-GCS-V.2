@@ -140,7 +140,7 @@ export const PARAM_METADATA: Record<string, ParamMeta> = {
   // Serial & Telemetry
   SERIAL1_PROTOCOL: { description: 'Telem1 protocol (Holybro 433 MHz SiK)', rebootRequired: true, options: SERIAL_PROTOCOL_OPTS },
   SERIAL1_BAUD: { description: 'Telem1 baud rate (57 = 57600)', rebootRequired: true },
-  SERIAL2_PROTOCOL: { description: 'Telem2 protocol (Radxa Rock 5B companion)', rebootRequired: true, options: SERIAL_PROTOCOL_OPTS },
+  SERIAL2_PROTOCOL: { description: 'Telem2 protocol (Radxa Dragon Q6A companion)', rebootRequired: true, options: SERIAL_PROTOCOL_OPTS },
   SERIAL2_BAUD: { description: 'Telem2 baud rate (921 = 921600)', rebootRequired: true },
   SR1_POSITION: { description: 'Telem1 local/global position stream rate', units: 'Hz' },
   SR1_EXTRA1: { description: 'Telem1 attitude stream rate', units: 'Hz' },
