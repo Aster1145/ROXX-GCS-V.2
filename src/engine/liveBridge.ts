@@ -119,6 +119,11 @@ export interface IncomingTelemetryPatch {
     lon: number;
     altM: number;
   };
+  missionState?: string;
+  homeLocked?: boolean;
+  hflowHealthy?: boolean;
+  homePose?: { x: number; y: number; yawRad: number };
+  entryWaypoint?: { x: number; y: number; yawRad: number };
 }
 
 export interface LiveVisionDetection {
@@ -333,6 +338,23 @@ export class TelemetryBridgeClient {
           if (typeof body.radxaTempC === 'number') patch.radxaTempC = body.radxaTempC;
           if (typeof body.oakdFps === 'number') patch.oakdFps = body.oakdFps;
           if (typeof body.ambientLux === 'number') patch.ambientLux = body.ambientLux;
+          if (typeof body.mission_state === 'string') patch.missionState = body.mission_state;
+          if (typeof body.home_locked === 'boolean') patch.homeLocked = body.home_locked;
+          if (typeof body.hflow_healthy === 'boolean') patch.hflowHealthy = body.hflow_healthy;
+          if (body.home_pose && typeof body.home_pose === 'object') {
+            patch.homePose = {
+              x: Number(body.home_pose.x ?? 0),
+              y: Number(body.home_pose.y ?? 0),
+              yawRad: Number(body.home_pose.yaw ?? body.home_pose.yawRad ?? 0),
+            };
+          }
+          if (body.entry_waypoint && typeof body.entry_waypoint === 'object') {
+            patch.entryWaypoint = {
+              x: Number(body.entry_waypoint.x ?? 0),
+              y: Number(body.entry_waypoint.y ?? 0),
+              yawRad: Number(body.entry_waypoint.yaw ?? body.entry_waypoint.yawRad ?? 0),
+            };
+          }
           if (Array.isArray(body.detections)) {
             patch.detections = body.detections
               .map((item: unknown): LiveVisionDetection | null => {
@@ -425,6 +447,36 @@ export class TelemetryBridgeClient {
   async sendNativeEmergencyKill(): Promise<KillCommandResponse | null> {
     if (!isTauriRuntime()) return null;
     return invoke<KillCommandResponse>('cmd_emergency_kill');
+  }
+
+  sendPreflightHomeLock(
+    entryForwardM: number,
+    takeoffAltM = 1.2,
+    radxaWsUrl = 'ws://192.168.0.10:8765'
+  ): boolean {
+    const payload = {
+      type: 'preflight_home_lock',
+      confirm_home: true,
+      entry_forward_m: entryForwardM,
+      takeoff_alt_m: takeoffAltM,
+      require_hflow_lock: true,
+    };
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.sendRaw(payload);
+    }
+    try {
+      const oneShot = new WebSocket(radxaWsUrl);
+      oneShot.onopen = () => {
+        try {
+          oneShot.send(JSON.stringify(payload));
+        } finally {
+          window.setTimeout(() => oneShot.close(1000, 'Preflight sent'), 250);
+        }
+      };
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   sendCommand(command: string, params: Record<string, unknown> = {}): boolean {

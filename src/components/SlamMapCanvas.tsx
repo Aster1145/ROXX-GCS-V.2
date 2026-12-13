@@ -35,6 +35,7 @@ import type { Point2D, ScanRay } from '../engine/slamPlanner';
 import type {
   DetectedTarget,
   MapViewMode,
+  PreflightWaypoint,
   TelemetrySnapshot,
   TrajectoryPoint,
   Waypoint,
@@ -55,6 +56,11 @@ interface SlamMapCanvasProps {
   showCostmap: boolean;
   showWaypoints: boolean;
   showFov: boolean;
+  preflightHomePose?: PreflightWaypoint | null;
+  preflightEntryWaypoint?: PreflightWaypoint | null;
+  preflightHomeLocked?: boolean;
+  pickEntryMode?: boolean;
+  onPickEntryPoint?: (x: number, y: number) => void;
   onViewModeChange: (mode: MapViewMode) => void;
   onSelectTarget: (id: string | null) => void;
   onAcknowledgeTarget: (id: string) => void;
@@ -81,6 +87,11 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
   showCostmap,
   showWaypoints,
   showFov,
+  preflightHomePose = null,
+  preflightEntryWaypoint = null,
+  preflightHomeLocked = false,
+  pickEntryMode = false,
+  onPickEntryPoint,
   onViewModeChange,
   onSelectTarget,
   onAcknowledgeTarget,
@@ -123,6 +134,9 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
     showFov,
     followDrone,
     showGroundTruth,
+    preflightHomePose,
+    preflightEntryWaypoint,
+    preflightHomeLocked,
   });
   latestRef.current = {
     telemetry,
@@ -140,6 +154,9 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
     showFov,
     followDrone,
     showGroundTruth,
+    preflightHomePose,
+    preflightEntryWaypoint,
+    preflightHomeLocked,
   };
 
   const handleRecenter = useCallback(() => {
@@ -417,21 +434,76 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
         ctx.restore();
       }
 
-      // Launch Area Pad (2ft x 2ft outside bottom-left entrance)
+      // Launch / Landing Area Pad (NIDAR rulebook: 2ft x 2ft = 0.61m x 0.61m)
       const hx = toSx(HOME_POSITION.x);
       const hy = toSy(HOME_POSITION.y);
-      const padPx = Math.max(16, 0.65 * scale);
+      const padPx = Math.max(12, 0.61 * scale);
       ctx.fillStyle = 'rgba(74, 222, 128, 0.22)';
       ctx.strokeStyle = '#4ade80';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.roundRect(hx - padPx / 2, hy - padPx / 2, padPx, padPx, 3);
+      ctx.roundRect(hx - padPx / 2, hy - padPx / 2, padPx, padPx, 2);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#86efac';
-      ctx.font = '600 9.5px Inter, sans-serif';
+      ctx.font = '600 9px Inter, sans-serif';
       ctx.textAlign = 'left';
-      ctx.fillText('LAUNCH AREA', hx + padPx / 2 + 6, hy + 3.5);
+      ctx.fillText('LAUNCH / LAND (2ft×2ft)', hx + padPx / 2 + 6, hy + 3.5);
+
+      // Projected / Locked P_home -> P_entry Maze Entry Gate
+      if (s.preflightEntryWaypoint) {
+        const pHome = s.preflightHomePose ?? {
+          x: HOME_POSITION.x,
+          y: HOME_POSITION.y,
+          yawRad: Math.PI / 2,
+        };
+        const phx = toSx(pHome.x);
+        const phy = toSy(pHome.y);
+        const pex = toSx(s.preflightEntryWaypoint.x);
+        const pey = toSy(s.preflightEntryWaypoint.y);
+
+        ctx.save();
+        ctx.strokeStyle = s.preflightHomeLocked ? '#34d399' : '#fbbf24';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(phx, phy);
+        ctx.lineTo(pex, pey);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // P_home ring when locked
+        if (s.preflightHomeLocked) {
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(phx, phy, 7, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // P_entry gate diamond marker
+        ctx.fillStyle = s.preflightHomeLocked ? 'rgba(52, 211, 153, 0.25)' : 'rgba(251, 191, 36, 0.22)';
+        ctx.strokeStyle = s.preflightHomeLocked ? '#34d399' : '#fbbf24';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(pex, pey - 8);
+        ctx.lineTo(pex + 8, pey);
+        ctx.lineTo(pex, pey + 8);
+        ctx.lineTo(pex - 8, pey);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = s.preflightHomeLocked ? '#6ee7b7' : '#fde68a';
+        ctx.font = '700 9.5px "JetBrains Mono", monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          `P_entry (${s.preflightEntryWaypoint.x.toFixed(1)}, ${s.preflightEntryWaypoint.y.toFixed(1)})`,
+          pex + 11,
+          pey + 3
+        );
+        ctx.restore();
+      }
 
       // Trajectory History
       if (s.trajectory.length >= 2) {
@@ -645,8 +717,8 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
         const x1 = rx * cosY - ry * sinY;
         const y1 = rx * sinY + ry * cosY;
 
-        const y2 = y1 * cosP - rz * sinP;
-        const z2 = y1 * sinP + rz * cosP;
+        const y2 = y1 * sinP + rz * cosP;
+        const z2 = y1 * cosP - rz * sinP;
 
         const depth = camDist + z2;
         if (depth < 1.2) return null;
@@ -712,15 +784,31 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
         }
       }
 
-      const lp = project(HOME_POSITION.x, HOME_POSITION.y, 0.01);
-      if (lp) {
-        ctx.fillStyle = 'rgba(74, 222, 128, 0.35)';
+      // NIDAR Rulebook 2ft x 2ft (0.61m x 0.61m) Launch & Landing Pad on ground (z = 0.01)
+      const padHalf = 0.305;
+      const lp0 = project(HOME_POSITION.x - padHalf, HOME_POSITION.y - padHalf, 0.01);
+      const lp1 = project(HOME_POSITION.x + padHalf, HOME_POSITION.y - padHalf, 0.01);
+      const lp2 = project(HOME_POSITION.x + padHalf, HOME_POSITION.y + padHalf, 0.01);
+      const lp3 = project(HOME_POSITION.x - padHalf, HOME_POSITION.y + padHalf, 0.01);
+      const lpCenter = project(HOME_POSITION.x, HOME_POSITION.y, 0.02);
+      if (lp0 && lp1 && lp2 && lp3) {
+        ctx.fillStyle = 'rgba(74, 222, 128, 0.24)';
         ctx.strokeStyle = '#4ade80';
-        ctx.lineWidth = 1.4;
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(lp.sx, lp.sy, 6, 0, Math.PI * 2);
+        ctx.moveTo(lp0.sx, lp0.sy);
+        ctx.lineTo(lp1.sx, lp1.sy);
+        ctx.lineTo(lp2.sx, lp2.sy);
+        ctx.lineTo(lp3.sx, lp3.sy);
+        ctx.closePath();
         ctx.fill();
         ctx.stroke();
+      }
+      if (lpCenter) {
+        ctx.fillStyle = '#86efac';
+        ctx.font = '700 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('H · 2ft×2ft', lpCenter.sx, lpCenter.sy + 14);
       }
 
       ctx.lineWidth = 1;
@@ -1003,6 +1091,14 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
       return;
     }
 
+    if (viewMode === '2D' && pickEntryMode && onPickEntryPoint) {
+      const pt = screenToWorld2D(e.clientX, e.clientY);
+      if (pt) {
+        onPickEntryPoint(+pt.wx.toFixed(2), +pt.wy.toFixed(2));
+        return;
+      }
+    }
+
     if (viewMode === '2D' && telemetry.flightMode === 'GUIDED' && telemetry.armState === 'ARMED') {
       const pt = screenToWorld2D(e.clientX, e.clientY);
       if (pt && !isPointBlocked(pt.wx, pt.wy, 0.35)) {
@@ -1043,6 +1139,13 @@ export const SlamMapCanvas: React.FC<SlamMapCanvasProps> = ({
       />
 
       {/* Guided Mode Helper Callout */}
+      {pickEntryMode && (
+        <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 rounded-lg border border-amber-500/45 bg-[#12151c]/95 px-3 py-1.5 text-[11px] font-medium text-amber-200 shadow-xl">
+          {viewMode === '2D'
+            ? 'Click on the 2D SLAM map to set Maze Entry Point (P_entry)'
+            : 'Switch to 2D view to click and set P_entry'}
+        </div>
+      )}
       {telemetry.flightMode === 'GUIDED' && viewMode === '2D' && telemetry.armState === 'ARMED' && (
         <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-lg gcs-hud-card px-3 py-1.5 text-[11px] font-medium text-[#e8eaed]">
           <Navigation className="h-3.5 w-3.5 text-[#e59a6e]" />

@@ -21,6 +21,7 @@ import {
   type SimWorldState,
 } from './engine/telemetryEngine';
 import type {
+  AutonomyMissionState,
   DataSourceMode,
   DetectedTarget,
   FaultInjectionState,
@@ -30,6 +31,7 @@ import type {
   MapViewMode,
   NavMapMode,
   NavMapModeSelection,
+  PreflightHomeLockState,
   SafetyActionType,
   SimScenario,
   VisionFeedMode,
@@ -40,6 +42,7 @@ import { MissionControlStrip } from './components/MissionControlStrip';
 import { SlamMapCanvas } from './components/SlamMapCanvas';
 import { GpsEarthMap } from './components/GpsEarthMap';
 import { VisionPanel } from './components/VisionPanel';
+import { PreflightCard } from './components/PreflightCard';
 import { SpeedAltitudeGraph, type TelemetrySample } from './components/SpeedAltitudeGraph';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { ParametersPanel } from './components/ParametersPanel';
@@ -114,6 +117,18 @@ export function App() {
   const [simGpsActive, setSimGpsActive] = useState(false);
   const [lastKnownGlobalPose, setLastKnownGlobalPose] = useState<GlobalPose | null>(null);
   const [globalTrail, setGlobalTrail] = useState<Array<[number, number]>>([]);
+  const [preflightState, setPreflightState] = useState<PreflightHomeLockState>({
+    missionState: 'IDLE',
+    homeLocked: false,
+    entryConfirmed: false,
+    entryForwardM: 1.5,
+    takeoffAltM: 1.2,
+    homePose: null,
+    entryWaypoint: null,
+    hflowHealthy: true,
+  });
+  const [pickEntryMode, setPickEntryMode] = useState(false);
+  const [radxaWsUrl, setRadxaWsUrl] = useState('ws://192.168.0.10:8765');
   const bridgeClientRef = useRef<TelemetryBridgeClient | null>(null);
   if (!bridgeClientRef.current) {
     bridgeClientRef.current = new TelemetryBridgeClient();
@@ -302,6 +317,22 @@ export function App() {
     if (patch.detections !== undefined) {
       setLiveDetections(patch.detections);
     }
+    if (
+      patch.missionState !== undefined ||
+      patch.homeLocked !== undefined ||
+      patch.homePose !== undefined ||
+      patch.entryWaypoint !== undefined ||
+      patch.hflowHealthy !== undefined
+    ) {
+      setPreflightState((prev) => ({
+        ...prev,
+        missionState: (patch.missionState as AutonomyMissionState) ?? prev.missionState,
+        homeLocked: patch.homeLocked ?? prev.homeLocked,
+        homePose: patch.homePose ?? prev.homePose,
+        entryWaypoint: patch.entryWaypoint ?? prev.entryWaypoint,
+        hflowHealthy: patch.hflowHealthy ?? prev.hflowHealthy,
+      }));
+    }
     setSimState((prev) => {
       const t = prev.telemetry;
       const nextPose = {
@@ -466,6 +497,9 @@ export function App() {
       if (cfg.streamUrl !== undefined) {
         setCameraStreamUrl(cfg.streamUrl.trim());
       }
+      if (cfg.radxaUrl !== undefined) {
+        setRadxaWsUrl(cfg.radxaUrl.trim() || 'ws://192.168.0.10:8765');
+      }
       if (cfg.mode === 'simulation') {
         const nextScenario = cfg.simScenario ?? simScenarioRef.current;
         bridgeClientRef.current?.disconnect();
@@ -477,7 +511,18 @@ export function App() {
         setSelectedTargetId(null);
         setSimPaused(false);
         setTelemetryHistory([]);
-        setSimState(createInitialSimState(true, nextScenario));
+        setSimState(createInitialSimState(false, nextScenario));
+        setPickEntryMode(false);
+        setPreflightState({
+          missionState: 'IDLE',
+          homeLocked: false,
+          entryConfirmed: false,
+          entryForwardM: 1.5,
+          takeoffAltM: 1.2,
+          homePose: null,
+          entryWaypoint: null,
+          hflowHealthy: true,
+        });
         showToast(
           nextScenario === 'BATTERY_FAILSAFE'
             ? 'Started Battery Failsafe Demo (~50% RTL)'
@@ -927,8 +972,19 @@ export function App() {
     setSelectedTargetId(null);
     setSimPaused(false);
     setTelemetryHistory([]);
-    setSimState(createInitialSimState(true, simScenarioRef.current));
-    showToast('Sortie reset — launching from Launch Area', 'info');
+    setSimState(createInitialSimState(false, simScenarioRef.current));
+    setPickEntryMode(false);
+    setPreflightState({
+      missionState: 'IDLE',
+      homeLocked: false,
+      entryConfirmed: false,
+      entryForwardM: 1.5,
+      takeoffAltM: 1.2,
+      homePose: null,
+      entryWaypoint: null,
+      hflowHealthy: true,
+    });
+    showToast('Sortie reset to Preflight IDLE — 1. Lock Home -> 2. Set Entry -> 3. Start', 'info');
   }, [showToast]);
 
   const handleExportJson = useCallback(async () => {
@@ -1000,6 +1056,179 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingSafety, bridgeModalOpen, shortcutsOpen, selectedTargetId, workspaceTab, dataSource, handleToggleFault]);
 
+  const effectivePreflight = useMemo<PreflightHomeLockState>(() => {
+    const p = activeWorld.telemetry.pose;
+    const hflowOk =
+      dataSource === 'LIVE'
+        ? preflightState.hflowHealthy &&
+          activeWorld.telemetry.perception.opticalFlow.quality >= 100 &&
+          activeWorld.telemetry.perception.downwardTof.valid
+        : activeWorld.telemetry.perception.opticalFlow.quality >= 100 &&
+          activeWorld.telemetry.perception.downwardTof.valid;
+    const baseHome = preflightState.homePose ?? { x: p.x, y: p.y, yawRad: p.yawRad };
+    const projectedEntry = preflightState.entryWaypoint ?? {
+      x: +(baseHome.x + preflightState.entryForwardM * Math.cos(baseHome.yawRad)).toFixed(2),
+      y: +(baseHome.y + preflightState.entryForwardM * Math.sin(baseHome.yawRad)).toFixed(2),
+      yawRad: baseHome.yawRad,
+    };
+    const liveMissionState =
+      dataSource === 'SIMULATION' ? simState.missionState : preflightState.missionState;
+    return {
+      ...preflightState,
+      missionState: liveMissionState,
+      hflowHealthy: hflowOk,
+      entryWaypoint: projectedEntry,
+    };
+  }, [activeWorld.telemetry.perception, activeWorld.telemetry.pose, dataSource, preflightState, simState.missionState]);
+
+  const handleEnterPreflightIdle = useCallback(() => {
+    setSimPaused(false);
+    setSimState(() => createInitialSimState(false, simScenarioRef.current));
+    setPickEntryMode(false);
+    setPreflightState((prev) => ({
+      ...prev,
+      missionState: 'IDLE',
+      homeLocked: false,
+      entryConfirmed: false,
+      homePose: null,
+      entryWaypoint: null,
+    }));
+    showToast('Entered Preflight IDLE — 1. Lock Home -> 2. Set Entry -> 3. Start Flight', 'info');
+  }, [showToast]);
+
+  const handleConfirmHomeLock = useCallback(() => {
+    const p = activeWorld.telemetry.pose;
+    const homePose = { x: +p.x.toFixed(2), y: +p.y.toFixed(2), yawRad: p.yawRad };
+    const d = preflightState.entryForwardM;
+    const entryWaypoint = {
+      x: +(homePose.x + d * Math.cos(homePose.yawRad)).toFixed(2),
+      y: +(homePose.y + d * Math.sin(homePose.yawRad)).toFixed(2),
+      yawRad: homePose.yawRad,
+    };
+    setPreflightState((prev) => ({
+      ...prev,
+      homeLocked: true,
+      homePose,
+      entryWaypoint,
+    }));
+    if (dataSource === 'LIVE') {
+      bridgeClientRef.current?.sendPreflightHomeLock(d, preflightState.takeoffAltM, radxaWsUrl);
+    }
+    showToast(
+      `Step 1 Complete: Home Locked (${homePose.x.toFixed(1)}, ${homePose.y.toFixed(1)}) — Next: Set Entry Point`,
+      'ok'
+    );
+  }, [activeWorld.telemetry.pose, dataSource, preflightState.entryForwardM, preflightState.takeoffAltM, radxaWsUrl, showToast]);
+
+  const handleEntryForwardChange = useCallback((meters: number) => {
+    setPreflightState((prev) => {
+      const nextEntry = prev.homePose
+        ? {
+            x: +(prev.homePose.x + meters * Math.cos(prev.homePose.yawRad)).toFixed(2),
+            y: +(prev.homePose.y + meters * Math.sin(prev.homePose.yawRad)).toFixed(2),
+            yawRad: prev.homePose.yawRad,
+          }
+        : null;
+      return {
+        ...prev,
+        entryForwardM: meters,
+        entryWaypoint: nextEntry,
+      };
+    });
+  }, []);
+
+  const handleConfirmEntryPoint = useCallback(() => {
+    if (!effectivePreflight.homeLocked || !effectivePreflight.entryWaypoint) return;
+    setPickEntryMode(false);
+    setPreflightState((prev) => ({
+      ...prev,
+      entryConfirmed: true,
+    }));
+    if (dataSource === 'LIVE') {
+      bridgeClientRef.current?.sendPreflightHomeLock(
+        effectivePreflight.entryForwardM,
+        effectivePreflight.takeoffAltM,
+        radxaWsUrl
+      );
+    }
+    showToast(
+      `Step 2 Complete: P_entry (${effectivePreflight.entryWaypoint.x.toFixed(1)}, ${effectivePreflight.entryWaypoint.y.toFixed(1)}) — Ready to Start`,
+      'ok'
+    );
+  }, [dataSource, effectivePreflight, radxaWsUrl, showToast]);
+
+  const handlePickEntryPoint = useCallback(
+    (wx: number, wy: number) => {
+      const home = effectivePreflight.homePose ?? {
+        x: activeWorld.telemetry.pose.x,
+        y: activeWorld.telemetry.pose.y,
+        yawRad: activeWorld.telemetry.pose.yawRad,
+      };
+      const dist = +Math.max(0.5, Math.hypot(wx - home.x, wy - home.y)).toFixed(2);
+      const yaw = Math.atan2(wy - home.y, wx - home.x);
+      setPickEntryMode(false);
+      setPreflightState((prev) => ({
+        ...prev,
+        homeLocked: true,
+        homePose: home,
+        entryConfirmed: true,
+        entryForwardM: Math.min(2.0, Math.max(1.0, dist)),
+        entryWaypoint: { x: wx, y: wy, yawRad: yaw },
+      }));
+      if (dataSource === 'LIVE') {
+        bridgeClientRef.current?.sendPreflightHomeLock(
+          Math.min(2.0, Math.max(1.0, dist)),
+          effectivePreflight.takeoffAltM,
+          radxaWsUrl
+        );
+      }
+      showToast(`Step 2 Complete: P_entry set at (${wx.toFixed(1)}, ${wy.toFixed(1)})`, 'ok');
+    },
+    [activeWorld.telemetry.pose, dataSource, effectivePreflight.homePose, effectivePreflight.takeoffAltM, radxaWsUrl, showToast]
+  );
+
+  const handleStartMission = useCallback(() => {
+    if (!effectivePreflight.homeLocked || !effectivePreflight.entryConfirmed || !effectivePreflight.hflowHealthy) {
+      return;
+    }
+    setPickEntryMode(false);
+    setPreflightState((prev) => ({ ...prev, missionState: 'ARM_TAKEOFF' }));
+    setSimState((prev) => {
+      const res = pushEvent(
+        prev.events,
+        prev.eventCounter,
+        prev.simStartEpochMs,
+        prev.telemetry.missionSec,
+        'INFO',
+        'SAFETY',
+        `Start Mission: ARM_TAKEOFF (1.2m) -> ENTER_MAZE (${effectivePreflight.entryForwardM.toFixed(2)}m) -> EXPLORE`
+      );
+      return {
+        ...prev,
+        missionState: 'ARM_TAKEOFF',
+        homePose: effectivePreflight.homePose,
+        entryWaypoint: effectivePreflight.entryWaypoint,
+        events: res.events,
+        eventCounter: res.counter,
+        telemetry: {
+          ...prev.telemetry,
+          armState: 'ARMED',
+          flightMode: 'AUTO',
+        },
+      };
+    });
+    if (dataSource === 'SIMULATION') {
+      setSimPaused(false);
+    } else {
+      bridgeClientRef.current?.sendCommand('START_MISSION', {
+        entry_forward_m: effectivePreflight.entryForwardM,
+        takeoff_alt_m: effectivePreflight.takeoffAltM,
+        entry_waypoint: effectivePreflight.entryWaypoint,
+      });
+    }
+    showToast('Autonomous Flight Started: ARM_TAKEOFF -> ENTER_MAZE -> EXPLORE', 'ok');
+  }, [dataSource, effectivePreflight, showToast]);
+
   const confirmedTargetCount = activeWorld.targets.filter((t) => t.dedupStatus === 'LOGGED').length;
   const pendingTargetCount = activeWorld.targets.length - confirmedTargetCount;
   const newTargetCount = activeWorld.targets.filter((t) => t.dedupStatus === 'NEW').length;
@@ -1057,6 +1286,8 @@ export function App() {
           setDockTab('SIM');
           setWorkspaceTab('LOGBOOK');
         }}
+        isPreflightIdle={effectivePreflight.missionState === 'IDLE' && activeWorld.telemetry.armState !== 'ARMED'}
+        onEnterPreflightIdle={handleEnterPreflightIdle}
       />
 
       {/* 3. Full-Bleed Interactive Stage */}
@@ -1116,6 +1347,11 @@ export function App() {
                   showCostmap={showCostmap}
                   showWaypoints={showWaypoints}
                   showFov={showFov}
+                  preflightHomePose={effectivePreflight.homePose}
+                  preflightEntryWaypoint={effectivePreflight.entryWaypoint}
+                  preflightHomeLocked={effectivePreflight.homeLocked}
+                  pickEntryMode={pickEntryMode}
+                  onPickEntryPoint={handlePickEntryPoint}
                   onViewModeChange={setMapView}
                   onSelectTarget={setSelectedTargetId}
                   onAcknowledgeTarget={handleAcknowledgeTarget}
@@ -1146,6 +1382,20 @@ export function App() {
                   liveConnected={liveBridge.status === 'CONNECTED'}
                   streamUrl={cameraStreamUrl}
                   liveDetections={liveDetections}
+                />
+              </div>
+
+              {/* Floating Preflight Checks & Home Lock Card beside Camera Feed */}
+              <div className="pointer-events-none absolute top-12 left-[256px] z-10">
+                <PreflightCard
+                  telemetry={activeWorld.telemetry}
+                  preflight={effectivePreflight}
+                  pickEntryMode={pickEntryMode}
+                  onConfirmHomeLock={handleConfirmHomeLock}
+                  onEntryForwardChange={handleEntryForwardChange}
+                  onConfirmEntryPoint={handleConfirmEntryPoint}
+                  onTogglePickEntryMode={() => setPickEntryMode((v) => !v)}
+                  onStartMission={handleStartMission}
                 />
               </div>
 

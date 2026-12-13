@@ -838,7 +838,7 @@ export const VisionPanel: React.FC<VisionPanelProps> = ({
                 }`}
                 title={isLiveStreamActive ? `Streaming ${cleanStreamUrl}` : 'Simulated OAK-D Lite feed'}
               >
-                {isLiveStreamActive ? 'LIVE STREAM' : 'SIMULATED'}
+                {isLiveStreamActive ? 'LIVE' : 'SIM'}
               </span>
             </div>
 

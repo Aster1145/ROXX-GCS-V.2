@@ -268,6 +268,32 @@ export interface LiveBridgeConfig {
 export type NavMapMode = 'gps-denied' | 'gps-earth';
 export type NavMapModeSelection = 'auto' | NavMapMode;
 
+export type AutonomyMissionState =
+  | 'IDLE'
+  | 'ARM_TAKEOFF'
+  | 'ENTER_MAZE'
+  | 'EXPLORE'
+  | 'ASTAR_RTL'
+  | 'LAND'
+  | 'DONE';
+
+export interface PreflightWaypoint {
+  x: number;
+  y: number;
+  yawRad: number;
+}
+
+export interface PreflightHomeLockState {
+  missionState: AutonomyMissionState;
+  homeLocked: boolean;
+  entryConfirmed: boolean;
+  entryForwardM: number;
+  takeoffAltM: number;
+  homePose: PreflightWaypoint | null;
+  entryWaypoint: PreflightWaypoint | null;
+  hflowHealthy: boolean;
+}
+
 export interface GlobalPose {
   lat: number;
   lon: number;

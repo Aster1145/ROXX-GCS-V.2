@@ -27,6 +27,7 @@ import {
   type ScanRay,
 } from './slamPlanner';
 import type {
+  AutonomyMissionState,
   ComputeHealth,
   DetectedTarget,
   EkfNavSource,
@@ -37,6 +38,7 @@ import type {
   MotorDiagnostic,
   PerceptionTelemetry,
   PowerTelemetry,
+  PreflightWaypoint,
   RailHealth,
   SimScenario,
   TelemetrySnapshot,
@@ -60,6 +62,9 @@ export interface SimWorldState {
   scanRays: ScanRay[];
   explorationComplete: boolean;
   targetObserveTimers: Record<string, number>;
+  missionState: AutonomyMissionState;
+  homePose: PreflightWaypoint | null;
+  entryWaypoint: PreflightWaypoint | null;
 }
 
 function isoAt(baseEpochMs: number, missionSec: number): string {
@@ -437,7 +442,7 @@ function buildPerception(
   };
 }
 
-export function createInitialSimState(_startFresh = false, scenario: SimScenario = 'FULL_MISSION'): SimWorldState {
+export function createInitialSimState(autoStart = false, scenario: SimScenario = 'FULL_MISSION'): SimWorldState {
   const baseEpochMs = Date.now();
   const pose: TelemetrySnapshot['pose'] = {
     x: HOME_POSITION.x,
@@ -463,14 +468,18 @@ export function createInitialSimState(_startFresh = false, scenario: SimScenario
   const costmapGrid = createCostmap();
   const scanRays = castSlamScan(discoveredGrid, costmapGrid, pose.x, pose.y, pose.yawRad, true);
 
+  const initialArmState: TelemetrySnapshot['armState'] = autoStart ? 'ARMED' : 'DISARMED';
+  const initialFlightMode: TelemetrySnapshot['flightMode'] = autoStart ? 'AUTO' : 'GUIDED';
+  const initialMissionState: AutonomyMissionState = autoStart ? 'EXPLORE' : 'IDLE';
+
   return {
     telemetry: {
       missionId: 'NIDAR 2026-27',
       vehicleName: 'AirMouse',
       teamName: 'Team Roxx Air Vehicles',
       missionSec: 0,
-      armState: 'ARMED',
-      flightMode: 'AUTO',
+      armState: initialArmState,
+      flightMode: initialFlightMode,
       navSource: 'VIO_PRIMARY',
       activeWaypointId: null,
       guidedGoal: null,
@@ -520,6 +529,9 @@ export function createInitialSimState(_startFresh = false, scenario: SimScenario
     scanRays,
     explorationComplete: false,
     targetObserveTimers: {},
+    missionState: initialMissionState,
+    homePose: null,
+    entryWaypoint: null,
   };
 }
 
@@ -570,6 +582,11 @@ export function stepSimulation(
   const costmapGrid = state.costmapGrid;
   let plannedPath = [...state.plannedPath];
   let explorationComplete = state.explorationComplete;
+  let missionState = state.missionState;
+  const homePose = state.homePose;
+  const entryWaypoint = state.entryWaypoint;
+  const rtlHome = homePose ?? HOME_POSITION;
+  const rtlEntry = entryWaypoint ?? { x: 0.5, y: 0.5 };
 
   // 1. Cast onboard OAK-D Lite / local safety rays to dynamically build occupancy grid & costmap
   const scanRays = castSlamScan(
@@ -590,9 +607,10 @@ export function stepSimulation(
   if (armState === 'ARMED' && flightMode !== 'RTL' && flightMode !== 'LAND') {
     if (lowBattery) {
       flightMode = 'RTL';
+      missionState = 'ASTAR_RTL';
       explorationComplete = true;
-      const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, 0.5, 0.5);
-      plannedPath = [...rtlPath, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+      const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, rtlEntry.x, rtlEntry.y);
+      plannedPath = [...rtlPath, { x: rtlEntry.x, y: rtlEntry.y }, { x: rtlHome.x, y: rtlHome.y }];
       const res = pushEvent(
         events,
         eventCounter,
@@ -606,9 +624,10 @@ export function stepSimulation(
       eventCounter = res.counter;
     } else if (flightMode === 'AUTO' && !explorationComplete && confirmedCount >= GROUND_TRUTH_VICTIMS.length) {
       flightMode = 'RTL';
+      missionState = 'ASTAR_RTL';
       explorationComplete = true;
-      const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, 0.5, 0.5);
-      plannedPath = [...rtlPath, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+      const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, rtlEntry.x, rtlEntry.y);
+      plannedPath = [...rtlPath, { x: rtlEntry.x, y: rtlEntry.y }, { x: rtlHome.x, y: rtlHome.y }];
       const res = pushEvent(
         events,
         eventCounter,
@@ -645,8 +664,43 @@ export function stepSimulation(
     let cruiseSpeed = 0.92;
 
     if (flightMode === 'AUTO') {
-      // Initial entry from Launch Area into (0.5, 0.5)
-      if (y < 0.28 && !explorationComplete) {
+      if (missionState === 'ARM_TAKEOFF') {
+        targetPt = { x: rtlHome.x, y: rtlHome.y, z: 1.2 };
+        cruiseSpeed = 0.55;
+        if (z >= 1.15) {
+          missionState = 'ENTER_MAZE';
+          const res = pushEvent(
+            events,
+            eventCounter,
+            state.simStartEpochMs,
+            missionSec,
+            'NAV',
+            'ROS2',
+            `ARM_TAKEOFF complete (1.2 m AGL) -> ENTER_MAZE toward P_entry (${rtlEntry.x.toFixed(2)}, ${rtlEntry.y.toFixed(2)}).`
+          );
+          events = res.events;
+          eventCounter = res.counter;
+        }
+      } else if (missionState === 'ENTER_MAZE') {
+        targetPt = { x: rtlEntry.x, y: rtlEntry.y, z: 1.2 };
+        cruiseSpeed = 0.82;
+        if (Math.hypot(rtlEntry.x - x, rtlEntry.y - y) < 0.15) {
+          missionState = 'EXPLORE';
+          plannedPath = [];
+          const res = pushEvent(
+            events,
+            eventCounter,
+            state.simStartEpochMs,
+            missionSec,
+            'NAV',
+            'ROS2',
+            'Reached P_entry — transitioning ENTER_MAZE -> EXPLORE (WFD + A*).'
+          );
+          events = res.events;
+          eventCounter = res.counter;
+        }
+      } else if (y < 0.28 && !explorationComplete) {
+        // Initial entry fallback from Launch Area into (0.5, 0.5)
         targetPt = { x: 0.5, y: 0.5, z: 1.25 };
         cruiseSpeed = 0.78;
       } else {
@@ -717,17 +771,18 @@ export function stepSimulation(
       targetPt = guidedGoal;
       cruiseSpeed = 1.05;
     } else if (flightMode === 'RTL') {
+      missionState = 'ASTAR_RTL';
       if (plannedPath.length === 0) {
-        const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, 0.5, 0.5);
+        const rtlPath = computeAStarPath(discoveredGrid, costmapGrid, x, y, rtlEntry.x, rtlEntry.y);
         if (rtlPath.length > 0) {
-          plannedPath = [...rtlPath, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+          plannedPath = [...rtlPath, { x: rtlEntry.x, y: rtlEntry.y }, { x: rtlHome.x, y: rtlHome.y }];
         } else {
-          // Breadcrumb fallback: retrace flown trajectory back to Launch Area
+          // Breadcrumb fallback: retrace flown trajectory back to P_entry -> P_home
           const reversed = [...state.trajectory]
             .reverse()
             .filter((_, idx) => idx % 2 === 0)
             .map((pt) => ({ x: pt.x, y: pt.y }));
-          plannedPath = [...reversed, { x: 0.5, y: 0.5 }, { x: HOME_POSITION.x, y: HOME_POSITION.y }];
+          plannedPath = [...reversed, { x: rtlEntry.x, y: rtlEntry.y }, { x: rtlHome.x, y: rtlHome.y }];
         }
       }
       if (plannedPath.length > 0) {
@@ -738,11 +793,12 @@ export function stepSimulation(
         targetPt = { x: plannedPath[0].x, y: plannedPath[0].y, z: 1.25 };
       }
       cruiseSpeed = 1.05;
-      const distHome = Math.hypot(HOME_POSITION.x - x, HOME_POSITION.y - y);
+      const distHome = Math.hypot(rtlHome.x - x, rtlHome.y - y);
       if (distHome < 0.35) {
-        targetPt = { x: HOME_POSITION.x, y: HOME_POSITION.y, z: 0.08 };
+        targetPt = { x: rtlHome.x, y: rtlHome.y, z: 0.08 };
         if (z <= 0.14) {
           armState = 'DISARMED';
+          missionState = 'DONE';
           const res = pushEvent(events, eventCounter, state.simStartEpochMs, missionSec, 'NAV', 'MAVLINK', 'RTL touchdown at Launch Area — motors automatically disarmed.');
           events = res.events;
           eventCounter = res.counter;
@@ -1087,6 +1143,9 @@ export function stepSimulation(
     scanRays,
     explorationComplete,
     targetObserveTimers,
+    missionState,
+    homePose,
+    entryWaypoint,
   };
 }
 
@@ -1285,5 +1344,8 @@ export function sampleReplayState(secRaw: number, faults: FaultInjectionState): 
     scanRays,
     explorationComplete: sec >= 102,
     targetObserveTimers: {},
+    missionState: sec >= 102 ? 'ASTAR_RTL' : 'EXPLORE',
+    homePose: null,
+    entryWaypoint: null,
   };
 }

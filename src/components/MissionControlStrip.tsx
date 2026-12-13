@@ -31,6 +31,7 @@ interface MissionControlStripProps {
   showCostmap: boolean;
   showWaypoints: boolean;
   showFov: boolean;
+  isPreflightIdle: boolean;
   onToggleCostmap: () => void;
   onToggleWaypoints: () => void;
   onToggleFov: () => void;
@@ -41,6 +42,7 @@ interface MissionControlStripProps {
   onExportJson: () => void;
   onExportCsv: () => void;
   onOpenBench: () => void;
+  onEnterPreflightIdle: () => void;
 }
 
 export const MissionControlStrip: React.FC<MissionControlStripProps> = ({
@@ -51,6 +53,7 @@ export const MissionControlStrip: React.FC<MissionControlStripProps> = ({
   showCostmap,
   showWaypoints,
   showFov,
+  isPreflightIdle,
   onToggleCostmap,
   onToggleWaypoints,
   onToggleFov,
@@ -61,6 +64,7 @@ export const MissionControlStrip: React.FC<MissionControlStripProps> = ({
   onExportJson,
   onExportCsv,
   onOpenBench,
+  onEnterPreflightIdle,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
 
@@ -392,19 +396,33 @@ export const MissionControlStrip: React.FC<MissionControlStripProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={onEnterPreflightIdle}
+                    title="Enter Preflight IDLE (Disarmed) for Home Lock & Maze Entry"
+                    className={`rounded-md py-1.5 px-2 text-[11px] font-medium transition-colors ${
+                      isPreflightIdle
+                        ? 'bg-amber-500/20 border border-amber-500/45 text-amber-200'
+                        : 'bg-[#2a2d34] hover:bg-[#353942] text-[#e8eaed]'
+                    }`}
+                  >
+                    Preflight
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
                     onClick={onExportJson}
                     className="rounded-md bg-[#2a2d34] hover:bg-[#353942] text-[#e8eaed] py-1.5 px-2 text-[11px] font-medium transition-colors"
                   >
                     Export JSON
                   </button>
+                  <button
+                    type="button"
+                    onClick={onExportCsv}
+                    className="rounded-md bg-[#e59a6e] hover:bg-[#eba880] text-[#17191d] py-1.5 px-2 text-[11px] font-semibold transition-colors"
+                  >
+                    Save CSV
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={onExportCsv}
-                  className="w-full rounded-md bg-[#e59a6e] hover:bg-[#eba880] text-[#17191d] py-1.5 px-3 text-[11.5px] font-semibold transition-colors"
-                >
-                  Save mission CSV
-                </button>
               </div>
             </div>
           </div>
