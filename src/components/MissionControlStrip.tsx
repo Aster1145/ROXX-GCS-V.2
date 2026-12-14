@@ -180,15 +180,19 @@ export const MissionControlStrip: React.FC<MissionControlStripProps> = ({
               <div className="flex flex-col justify-between gap-2 w-[156px]">
                 <div
                   className="gcs-lcd rounded-md px-2.5 py-1.5 font-mono text-[11px] font-bold tabular-nums leading-snug"
-                  title={`6S1P Pack Temp: ${power.batteryTempC.toFixed(1)}°C`}
+                  title={`${power.cellCount}S Pack (${power.mahCapacity} mAh) · Temp: ${power.batteryTempC.toFixed(1)}°C`}
                 >
                   <div className="flex justify-between gap-2">
                     <span>{power.packVoltage.toFixed(1)} VOLT</span>
-                    <span>{(power.packVoltage / 6).toFixed(2)}V/cell</span>
+                    <span>
+                      {power.packVoltage < 5.0
+                        ? 'USB / 0V'
+                        : `${(power.packVoltage / Math.max(1, power.cellCount)).toFixed(2)}V/cell`}
+                    </span>
                   </div>
                   <div className="flex justify-between text-[10px] opacity-85 mt-0.5">
                     <span>{power.mahUsed} / {power.mahCapacity} MAH</span>
-                    <span>{power.batteryTempC.toFixed(0)}°C</span>
+                    <span>{power.cellCount}S · {power.batteryTempC.toFixed(0)}°C</span>
                   </div>
                 </div>
 

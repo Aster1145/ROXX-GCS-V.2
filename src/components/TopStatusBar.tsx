@@ -24,7 +24,10 @@ import {
 } from 'lucide-react';
 import { isTauriRuntime, listSerialPorts, type SerialPortEntry } from '../engine/liveBridge';
 import type {
+  BatteryCellOption,
+  BatteryProfileConfig,
   DataSourceMode,
+  FcProfileOption,
   LiveBridgeConfig,
   RailHealth,
   SafetyActionType,
@@ -44,6 +47,11 @@ interface TopStatusBarProps {
   simScenario: SimScenario;
   liveBridge: LiveBridgeConfig;
   manualVioFault: boolean;
+  fcDisplayName: string;
+  fcProfile: FcProfileOption;
+  onFcProfileChange: (fc: FcProfileOption) => void;
+  batteryProfile: BatteryProfileConfig;
+  onBatteryProfileChange: (next: BatteryProfileConfig) => void;
   onTabChange: (tab: WorkspaceTab) => void;
   onSafetyAction: (action: SafetyActionType) => void;
   onRestoreVio: () => void;
@@ -78,6 +86,11 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   simScenario,
   liveBridge,
   manualVioFault,
+  fcDisplayName,
+  fcProfile,
+  onFcProfileChange,
+  batteryProfile,
+  onBatteryProfileChange,
   onTabChange,
   onSafetyAction,
   onRestoreVio,
@@ -252,7 +265,9 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
                 }`}
               />
               <div className="leading-tight">
-                <div className="text-[11px] font-medium text-[#e8eaed]">AirMouse H7</div>
+                <div className="text-[11px] font-medium text-[#e8eaed] max-w-[116px] truncate">
+                  {fcDisplayName}
+                </div>
                 <div className="text-[9.5px] text-[#8c929c]">{sourceLabel}</div>
               </div>
               <ChevronDown className="h-3.5 w-3.5 text-[#7a808a] ml-1" />
@@ -395,6 +410,25 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
 
                 <div className="space-y-1">
                   <label className="block text-[10.5px] text-[#8c929c]">
+                    Flight Controller Profile
+                  </label>
+                  <select
+                    value={fcProfile}
+                    onChange={(e) => onFcProfileChange(e.target.value as FcProfileOption)}
+                    className="w-full rounded-md bg-[#121316] border border-white/[0.08] px-2.5 py-1.5 text-[11px] text-[#e8eaed]"
+                  >
+                    <option value="AUTO">Auto-Detect (MAVLink / USB)</option>
+                    <option value="Pixhawk 6C">Pixhawk 6C (FMUv6C)</option>
+                    <option value="Zerodrag Strix H7">Zerodrag Strix H7</option>
+                    <option value="Cube Orange+">Cube Orange+ / CubeBlack</option>
+                    <option value="Matek H743">Matek H743 / F765</option>
+                    <option value="SpeedyBee F405/F7">SpeedyBee F405 / F7</option>
+                    <option value="Generic MAVLink">Generic MAVLink FC</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-[10.5px] text-[#8c929c]">
                     Radxa Dragon Q6A Stream (5 GHz WS)
                   </label>
                   <input
@@ -478,11 +512,63 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
                 <div className="flex items-center justify-between pb-2 border-b border-white/[0.07]">
                   <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[#e8eaed]">
                     <Zap className="h-3.5 w-3.5 text-[#e59a6e]" />
-                    <span>6S1P Pack &amp; Buck Rails</span>
+                    <span>{power.cellCount}S · {power.mahCapacity} mAh Pack</span>
                   </div>
                   <span className="text-[11px] tabular-nums text-[#9ba1ab]">
                     Δ {power.cellDeltaMv} mV
                   </span>
+                </div>
+
+                {/* Battery Cells (3S–12S) & Capacity Config */}
+                <div className="grid grid-cols-2 gap-2 my-2 text-[10.5px]">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[#8c929c]">Cell Count (3S–12S)</span>
+                    <select
+                      value={String(batteryProfile.cells)}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        onBatteryProfileChange({
+                          ...batteryProfile,
+                          cells: v === 'AUTO' ? 'AUTO' : (Number(v) as BatteryCellOption),
+                        });
+                      }}
+                      className="rounded-md bg-[#121316] border border-white/[0.08] px-2 py-1 text-[#e8eaed] font-mono text-[11px]"
+                    >
+                      <option value="AUTO">Auto ({power.cellCount}S)</option>
+                      <option value="3">3S (11.1V)</option>
+                      <option value="4">4S (14.8V)</option>
+                      <option value="5">5S (18.5V)</option>
+                      <option value="6">6S (22.2V)</option>
+                      <option value="7">7S (25.9V)</option>
+                      <option value="8">8S (29.6V)</option>
+                      <option value="10">10S (37.0V)</option>
+                      <option value="12">12S (44.4V)</option>
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[#8c929c]">Capacity (mAh)</span>
+                    <select
+                      value={String(batteryProfile.capacityMah)}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        onBatteryProfileChange({
+                          ...batteryProfile,
+                          capacityMah: v === 'AUTO' ? 'AUTO' : Number(v),
+                        });
+                      }}
+                      className="rounded-md bg-[#121316] border border-white/[0.08] px-2 py-1 text-[#e8eaed] font-mono text-[11px]"
+                    >
+                      <option value="AUTO">Auto (FC / {power.mahCapacity})</option>
+                      <option value="1500">1500 mAh</option>
+                      <option value="2200">2200 mAh</option>
+                      <option value="3300">3300 mAh</option>
+                      <option value="4200">4200 mAh</option>
+                      <option value="5000">5000 mAh</option>
+                      <option value="6000">6000 mAh</option>
+                      <option value="8000">8000 mAh</option>
+                      <option value="10000">10000 mAh</option>
+                    </select>
+                  </label>
                 </div>
 
                 <div className="grid grid-cols-6 gap-1.5 my-2.5">

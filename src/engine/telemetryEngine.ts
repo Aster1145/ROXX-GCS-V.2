@@ -75,6 +75,18 @@ function wallAt(baseEpochMs: number, missionSec: number): string {
   return formatWallTime(new Date(baseEpochMs + missionSec * 1000));
 }
 
+export function detectCellCount(voltage: number): number {
+  if (voltage < 5.0) return 3;
+  if (voltage <= 13.0) return 3;
+  if (voltage <= 17.4) return 4;
+  if (voltage <= 21.6) return 5;
+  if (voltage <= 25.9) return 6;
+  if (voltage <= 30.2) return 7;
+  if (voltage <= 34.6) return 8;
+  if (voltage <= 43.2) return 10;
+  return 12;
+}
+
 function buildPower(
   missionSec: number,
   armState: TelemetrySnapshot['armState'],
@@ -108,7 +120,7 @@ function buildPower(
       2.95,
       4.22
     ).toFixed(3)
-  ) as [number, number, number, number, number, number];
+  );
 
   const packVoltage = +cells.reduce((a, b) => a + b, 0).toFixed(2);
   const minCell = Math.min(...cells);
@@ -157,6 +169,7 @@ function buildPower(
     remainingPct,
     mahUsed,
     mahCapacity,
+    cellCount: 6,
     packTempC: batteryTempC,
     batteryTempC,
     cells,

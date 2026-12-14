@@ -81,6 +81,33 @@ pub struct MavlinkTelemetryPayload {
     pub home_lat: Option<f64>,
     pub home_lon: Option<f64>,
     pub home_alt_m: Option<f32>,
+    pub fc_name: Option<String>,
+    pub autopilot_name: Option<String>,
+    pub battery_cells: Option<u8>,
+    pub batt_capacity_mah: Option<i32>,
+}
+
+fn detect_cell_count(voltage: f32) -> Option<u8> {
+    if voltage < 5.0 {
+        return None;
+    }
+    if voltage <= 13.0 {
+        Some(3)
+    } else if voltage <= 17.4 {
+        Some(4)
+    } else if voltage <= 21.6 {
+        Some(5)
+    } else if voltage <= 25.9 {
+        Some(6)
+    } else if voltage <= 30.2 {
+        Some(7)
+    } else if voltage <= 34.6 {
+        Some(8)
+    } else if voltage <= 43.2 {
+        Some(10)
+    } else {
+        Some(12)
+    }
 }
 
 struct ActiveMavlink {
@@ -154,15 +181,23 @@ pub fn enumerate_serial_ports() -> Result<Vec<SerialPortEntry>, String> {
             serialport::SerialPortType::UsbPort(usb) => {
                 let prod = usb.product.clone().unwrap_or_else(|| "USB Serial".to_string());
                 let mfg = usb.manufacturer.clone().unwrap_or_default();
-                let hint = if prod.to_lowercase().contains("ftdi")
-                    || prod.to_lowercase().contains("cp210")
-                    || prod.to_lowercase().contains("sik")
+                let prod_lower = prod.to_lowercase();
+                let mfg_lower = mfg.to_lowercase();
+                let hint = if prod_lower.contains("ftdi")
+                    || prod_lower.contains("cp210")
+                    || prod_lower.contains("sik")
                     || usb.vid == 0x10c4
                     || usb.vid == 0x0403
                 {
-                    "Holybro 433 MHz SiK Radio (57600 baud)".to_string()
-                } else if usb.vid == 0x0483 || prod.to_lowercase().contains("strix") || prod.to_lowercase().contains("ardupilot") {
+                    "Telemetry Radio (57600 baud)".to_string()
+                } else if prod_lower.contains("pixhawk") || prod_lower.contains("6c") || prod_lower.contains("fmuv6") {
+                    format!("{prod} (115200 baud)")
+                } else if prod_lower.contains("cube") {
+                    format!("{prod} (115200 baud)")
+                } else if prod_lower.contains("strix") {
                     "Zerodrag Strix H7 USB FC (115200 baud)".to_string()
+                } else if usb.vid == 0x0483 || usb.vid == 0x2dae || usb.vid == 0x3162 || prod_lower.contains("ardupilot") || mfg_lower.contains("holybro") {
+                    format!("{} FC (115200 baud)", if prod.is_empty() { "MAVLink USB" } else { &prod })
                 } else {
                     format!("{mfg} {prod}").trim().to_string()
                 };
@@ -548,6 +583,11 @@ impl MavlinkManager {
                 target_comp.store(header.component_id as u8, Ordering::Release);
                 let mut st = state.write().await;
                 st.connected = true;
+                st.autopilot_name = Some(match hb.autopilot {
+                    MavAutopilot::MAV_AUTOPILOT_ARDUPILOTMEGA => "ArduPilot".to_string(),
+                    MavAutopilot::MAV_AUTOPILOT_PX4 => "PX4".to_string(),
+                    _ => "MAVLink".to_string(),
+                });
                 st.flight_mode = arducopter_mode_name(hb.custom_mode).to_string();
                 st.armed = hb.base_mode.contains(MavModeFlag::MAV_MODE_FLAG_SAFETY_ARMED);
                 dirty.store(true, Ordering::Release);
@@ -557,7 +597,12 @@ impl MavlinkManager {
                 if sys.voltage_battery != u16::MAX {
                     let v = sys.voltage_battery as f32 / 1000.0;
                     st.pack_voltage = v;
-                    st.per_cell_voltage = (v / 6.0 * 100.0).round() / 100.0;
+                    if let Some(cells) = detect_cell_count(v) {
+                        st.battery_cells = Some(cells);
+                        st.per_cell_voltage = (v / cells as f32 * 100.0).round() / 100.0;
+                    } else {
+                        st.per_cell_voltage = 0.0;
+                    }
                 }
                 if sys.current_battery >= 0 {
                     st.pack_current = sys.current_battery as f32 / 100.0;
@@ -579,7 +624,17 @@ impl MavlinkManager {
                 if !valid_cells.is_empty() {
                     let sum: f32 = valid_cells.iter().sum();
                     st.pack_voltage = sum;
-                    st.per_cell_voltage = (sum / valid_cells.len() as f32 * 100.0).round() / 100.0;
+                    let cell_count = if valid_cells.len() > 1 {
+                        Some(valid_cells.len() as u8)
+                    } else {
+                        detect_cell_count(sum)
+                    };
+                    if let Some(cells) = cell_count {
+                        st.battery_cells = Some(cells);
+                        st.per_cell_voltage = (sum / cells as f32 * 100.0).round() / 100.0;
+                    } else {
+                        st.per_cell_voltage = 0.0;
+                    }
                 }
                 if bat.current_battery >= 0 {
                     st.pack_current = bat.current_battery as f32 / 100.0;
@@ -718,6 +773,11 @@ impl MavlinkManager {
                     .trim_end_matches('\0')
                     .to_string();
                 if !name.is_empty() {
+                    if name == "BATT_CAPACITY" && pv.param_value > 0.0 {
+                        let mut st = state.write().await;
+                        st.batt_capacity_mah = Some(pv.param_value.round() as i32);
+                        dirty.store(true, Ordering::Release);
+                    }
                     let _ = param_tx.send(ParamValuePacket {
                         name,
                         value: pv.param_value,

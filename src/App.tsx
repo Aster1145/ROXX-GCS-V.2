@@ -15,6 +15,7 @@ import {
 } from './engine/liveBridge';
 import {
   createInitialSimState,
+  detectCellCount,
   pushEvent,
   sampleReplayState,
   stepSimulation,
@@ -22,9 +23,11 @@ import {
 } from './engine/telemetryEngine';
 import type {
   AutonomyMissionState,
+  BatteryProfileConfig,
   DataSourceMode,
   DetectedTarget,
   FaultInjectionState,
+  FcProfileOption,
   FlightMode,
   GlobalPose,
   LiveBridgeConfig,
@@ -128,6 +131,24 @@ export function App() {
     hflowHealthy: true,
   });
   const [pickEntryMode, setPickEntryMode] = useState(false);
+  const [batteryProfile, setBatteryProfile] = useState<BatteryProfileConfig>(() => {
+    try {
+      const raw = localStorage.getItem('roxx-gcs-battery-profile-v1');
+      if (raw) return JSON.parse(raw) as BatteryProfileConfig;
+    } catch {
+      // ignore storage errors
+    }
+    return { cells: 'AUTO', capacityMah: 'AUTO' };
+  });
+  const [fcProfile, setFcProfile] = useState<FcProfileOption>(() => {
+    try {
+      return (localStorage.getItem('roxx-gcs-fc-profile-v1') as FcProfileOption) || 'AUTO';
+    } catch {
+      return 'AUTO';
+    }
+  });
+  const [detectedFcName, setDetectedFcName] = useState<string | null>(null);
+  const [detectedBattCapacityMah, setDetectedBattCapacityMah] = useState<number | null>(null);
   const [radxaWsUrl, setRadxaWsUrl] = useState('ws://192.168.0.10:8765');
   const bridgeClientRef = useRef<TelemetryBridgeClient | null>(null);
   if (!bridgeClientRef.current) {
@@ -178,22 +199,28 @@ export function App() {
   }, [dataSource, simPaused, replayPlaying, replaySpeed]);
 
   // Active derived mission view state
+  const fcDisplayName = useMemo(() => {
+    if (fcProfile !== 'AUTO') return fcProfile;
+    if (dataSource === 'LIVE') return detectedFcName ?? 'MAVLink FC';
+    return 'AirMouse Sim';
+  }, [dataSource, detectedFcName, fcProfile]);
+
   const activeWorld = useMemo<SimWorldState>(() => {
+    let base: SimWorldState;
     if (dataSource === 'REPLAY') {
       const snap = sampleReplayState(replaySec, faults);
-      if (Object.keys(replayVerifiedIds).length > 0) {
-        return {
-          ...snap,
-          targets: snap.targets.map((t) =>
-            replayVerifiedIds[t.id] ? { ...t, dedupStatus: 'LOGGED' } : t
-          ),
-        };
-      }
-      return snap;
-    }
-    if (dataSource === 'LIVE') {
+      base =
+        Object.keys(replayVerifiedIds).length > 0
+          ? {
+              ...snap,
+              targets: snap.targets.map((t) =>
+                replayVerifiedIds[t.id] ? { ...t, dedupStatus: 'LOGGED' } : t
+              ),
+            }
+          : snap;
+    } else if (dataSource === 'LIVE') {
       const liveConnected = liveBridge.status === 'CONNECTED';
-      return {
+      base = {
         ...simState,
         telemetry: {
           ...simState.telemetry,
@@ -205,6 +232,7 @@ export function App() {
             },
             fc: {
               ...simState.telemetry.links.fc,
+              hardware: fcDisplayName,
               connected: liveConnected,
             },
             oakd: {
@@ -214,9 +242,80 @@ export function App() {
           },
         },
       };
+    } else {
+      base = simState;
     }
-    return simState;
-  }, [dataSource, replaySec, faults, replayVerifiedIds, simState, liveBridge]);
+
+    const rawPower = base.telemetry.power;
+    const isBenchUsb = rawPower.packVoltage < 5.0;
+    const targetCells =
+      batteryProfile.cells !== 'AUTO'
+        ? batteryProfile.cells
+        : dataSource === 'LIVE'
+          ? rawPower.cellCount > 0 && !isBenchUsb
+            ? rawPower.cellCount
+            : detectCellCount(rawPower.packVoltage)
+          : rawPower.cellCount;
+
+    const targetCapacityMah =
+      batteryProfile.capacityMah !== 'AUTO'
+        ? batteryProfile.capacityMah
+        : dataSource === 'LIVE' && detectedBattCapacityMah
+          ? detectedBattCapacityMah
+          : rawPower.mahCapacity;
+
+    const simScale =
+      dataSource !== 'LIVE' && batteryProfile.cells !== 'AUTO' && rawPower.cellCount > 0
+        ? targetCells / rawPower.cellCount
+        : 1;
+    const packVoltage = +(rawPower.packVoltage * simScale).toFixed(2);
+    const perCell = packVoltage < 5.0 ? 0 : packVoltage / Math.max(1, targetCells);
+    const cells = Array.from({ length: targetCells }, (_, idx) => {
+      if (packVoltage < 5.0) return 0;
+      const existing = rawPower.cells[idx];
+      if (existing !== undefined && simScale === 1 && rawPower.cells.length === targetCells) {
+        return existing;
+      }
+      return +perCell.toFixed(3);
+    });
+    const cellWarning =
+      packVoltage < 5.0
+        ? ('NOMINAL' as const)
+        : perCell < 3.3
+          ? ('CRIT' as const)
+          : perCell < 3.5
+            ? ('WARN' as const)
+            : ('NOMINAL' as const);
+
+    return {
+      ...base,
+      telemetry: {
+        ...base.telemetry,
+        fc: {
+          ...base.telemetry.fc,
+          boardName: fcDisplayName,
+        },
+        power: {
+          ...rawPower,
+          packVoltage,
+          cellCount: targetCells,
+          mahCapacity: targetCapacityMah,
+          cells,
+          cellWarning,
+        },
+      },
+    };
+  }, [
+    batteryProfile,
+    dataSource,
+    detectedBattCapacityMah,
+    fcDisplayName,
+    replaySec,
+    faults,
+    replayVerifiedIds,
+    simState,
+    liveBridge,
+  ]);
 
   // Effective GPS / GPS-Denied Pose & Mode Resolution
   const effectiveGlobalPose = useMemo<GlobalPose | null>(() => {
@@ -317,6 +416,12 @@ export function App() {
     if (patch.detections !== undefined) {
       setLiveDetections(patch.detections);
     }
+    if (patch.fcName || patch.autopilotName) {
+      setDetectedFcName(patch.fcName || `${patch.autopilotName} FC`);
+    }
+    if (patch.battCapacityMah && patch.battCapacityMah > 0) {
+      setDetectedBattCapacityMah(patch.battCapacityMah);
+    }
     if (
       patch.missionState !== undefined ||
       patch.homeLocked !== undefined ||
@@ -409,6 +514,7 @@ export function App() {
             packCurrent: patch.packCurrent ?? t.power.packCurrent,
             remainingPct: patch.remainingPct ?? t.power.remainingPct,
             mahUsed: patch.mahUsed ?? t.power.mahUsed,
+            cellCount: patch.batteryCells ?? t.power.cellCount,
             batteryTempC: patch.batteryTempC ?? t.power.batteryTempC,
             packTempC: patch.batteryTempC ?? t.power.packTempC,
           },
@@ -1112,7 +1218,8 @@ export function App() {
       entryWaypoint,
     }));
     if (dataSource === 'LIVE') {
-      bridgeClientRef.current?.sendPreflightHomeLock(d, preflightState.takeoffAltM, radxaWsUrl);
+      // Step 1 (§7a): omit entry_forward_m so relay locks P_home first
+      bridgeClientRef.current?.sendPreflightHomeLock(undefined, preflightState.takeoffAltM, radxaWsUrl);
     }
     showToast(
       `Step 1 Complete: Home Locked (${homePose.x.toFixed(1)}, ${homePose.y.toFixed(1)}) — Next: Set Entry Point`,
@@ -1220,11 +1327,15 @@ export function App() {
     if (dataSource === 'SIMULATION') {
       setSimPaused(false);
     } else {
-      bridgeClientRef.current?.sendCommand('START_MISSION', {
-        entry_forward_m: effectivePreflight.entryForwardM,
-        takeoff_alt_m: effectivePreflight.takeoffAltM,
-        entry_waypoint: effectivePreflight.entryWaypoint,
-      });
+      bridgeClientRef.current?.sendCompanionCommand(
+        'START_MISSION',
+        {
+          entry_forward_m: effectivePreflight.entryForwardM,
+          takeoff_alt_m: effectivePreflight.takeoffAltM,
+          entry_waypoint: effectivePreflight.entryWaypoint,
+        },
+        radxaWsUrl
+      );
     }
     showToast('Autonomous Flight Started: ARM_TAKEOFF -> ENTER_MAZE -> EXPLORE', 'ok');
   }, [dataSource, effectivePreflight, showToast]);
@@ -1246,6 +1357,25 @@ export function App() {
         simScenario={simScenario}
         liveBridge={liveBridge}
         manualVioFault={faults.vioDropout || faults.oakdLinkDrop}
+        fcDisplayName={fcDisplayName}
+        fcProfile={fcProfile}
+        onFcProfileChange={(fc) => {
+          setFcProfile(fc);
+          try {
+            localStorage.setItem('roxx-gcs-fc-profile-v1', fc);
+          } catch {
+            // ignore storage errors
+          }
+        }}
+        batteryProfile={batteryProfile}
+        onBatteryProfileChange={(next) => {
+          setBatteryProfile(next);
+          try {
+            localStorage.setItem('roxx-gcs-battery-profile-v1', JSON.stringify(next));
+          } catch {
+            // ignore storage errors
+          }
+        }}
         onTabChange={handleWorkspaceTabChange}
         onSafetyAction={setPendingSafety}
         onRestoreVio={() => {

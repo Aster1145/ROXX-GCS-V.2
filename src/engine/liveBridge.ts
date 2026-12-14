@@ -65,6 +65,10 @@ export interface MavlinkTelemetryPayload {
   homeLat: number | null;
   homeLon: number | null;
   homeAltM: number | null;
+  fcName?: string | null;
+  autopilotName?: string | null;
+  batteryCells?: number | null;
+  battCapacityMah?: number | null;
 }
 
 export interface IncomingTelemetryPatch {
@@ -124,6 +128,10 @@ export interface IncomingTelemetryPatch {
   hflowHealthy?: boolean;
   homePose?: { x: number; y: number; yawRad: number };
   entryWaypoint?: { x: number; y: number; yawRad: number };
+  fcName?: string;
+  autopilotName?: string;
+  batteryCells?: number;
+  battCapacityMah?: number;
 }
 
 export interface LiveVisionDetection {
@@ -226,6 +234,10 @@ export class TelemetryBridgeClient {
                   altM: p.homeAltM ?? 0,
                 }
               : undefined,
+          fcName: p.fcName ?? undefined,
+          autopilotName: p.autopilotName ?? undefined,
+          batteryCells: p.batteryCells ?? undefined,
+          battCapacityMah: p.battCapacityMah ?? undefined,
           rssiDbm: p.rssiDbm !== 0 ? p.rssiDbm : undefined,
           vibeX: p.vibeX,
           vibeY: p.vibeY,
@@ -338,21 +350,30 @@ export class TelemetryBridgeClient {
           if (typeof body.radxaTempC === 'number') patch.radxaTempC = body.radxaTempC;
           if (typeof body.oakdFps === 'number') patch.oakdFps = body.oakdFps;
           if (typeof body.ambientLux === 'number') patch.ambientLux = body.ambientLux;
-          if (typeof body.mission_state === 'string') patch.missionState = body.mission_state;
-          if (typeof body.home_locked === 'boolean') patch.homeLocked = body.home_locked;
-          if (typeof body.hflow_healthy === 'boolean') patch.hflowHealthy = body.hflow_healthy;
-          if (body.home_pose && typeof body.home_pose === 'object') {
+          if (typeof body.flowQuality === 'number') patch.flowQuality = body.flowQuality;
+          if (typeof body.flowVx === 'number') patch.flowVx = body.flowVx;
+          if (typeof body.flowVy === 'number') patch.flowVy = body.flowVy;
+          if (typeof body.statusText === 'string') patch.statusText = body.statusText;
+          if (typeof body.missionState === 'string') patch.missionState = body.missionState;
+          else if (typeof body.mission_state === 'string') patch.missionState = body.mission_state;
+          if (typeof body.homeLocked === 'boolean') patch.homeLocked = body.homeLocked;
+          else if (typeof body.home_locked === 'boolean') patch.homeLocked = body.home_locked;
+          if (typeof body.hflowHealthy === 'boolean') patch.hflowHealthy = body.hflowHealthy;
+          else if (typeof body.hflow_healthy === 'boolean') patch.hflowHealthy = body.hflow_healthy;
+          const rawHome = body.homePose ?? body.home_pose;
+          if (rawHome && typeof rawHome === 'object') {
             patch.homePose = {
-              x: Number(body.home_pose.x ?? 0),
-              y: Number(body.home_pose.y ?? 0),
-              yawRad: Number(body.home_pose.yaw ?? body.home_pose.yawRad ?? 0),
+              x: Number(rawHome.x ?? 0),
+              y: Number(rawHome.y ?? 0),
+              yawRad: Number(rawHome.yawRad ?? rawHome.yaw ?? 0),
             };
           }
-          if (body.entry_waypoint && typeof body.entry_waypoint === 'object') {
+          const rawEntry = body.entryWaypoint ?? body.entry_waypoint;
+          if (rawEntry && typeof rawEntry === 'object') {
             patch.entryWaypoint = {
-              x: Number(body.entry_waypoint.x ?? 0),
-              y: Number(body.entry_waypoint.y ?? 0),
-              yawRad: Number(body.entry_waypoint.yaw ?? body.entry_waypoint.yawRad ?? 0),
+              x: Number(rawEntry.x ?? 0),
+              y: Number(rawEntry.y ?? 0),
+              yawRad: Number(rawEntry.yawRad ?? rawEntry.yaw ?? 0),
             };
           }
           if (Array.isArray(body.detections)) {
@@ -450,17 +471,35 @@ export class TelemetryBridgeClient {
   }
 
   sendPreflightHomeLock(
-    entryForwardM: number,
+    entryForwardM?: number,
     takeoffAltM = 1.2,
     radxaWsUrl = 'ws://192.168.0.10:8765'
   ): boolean {
-    const payload = {
+    const payload: Record<string, unknown> = {
       type: 'preflight_home_lock',
       confirm_home: true,
-      entry_forward_m: entryForwardM,
       takeoff_alt_m: takeoffAltM,
       require_hflow_lock: true,
     };
+    if (entryForwardM !== undefined) {
+      payload.entry_forward_m = entryForwardM;
+    }
+    return this.sendOrOneShotWs(payload, radxaWsUrl);
+  }
+
+  sendCompanionCommand(
+    command: string,
+    params: Record<string, unknown> = {},
+    radxaWsUrl = 'ws://192.168.0.10:8765'
+  ): boolean {
+    if (this.sendCommand(command, params)) return true;
+    return this.sendOrOneShotWs(
+      { type: 'MAV_CMD', command, params, ts: Date.now() },
+      radxaWsUrl
+    );
+  }
+
+  private sendOrOneShotWs(payload: unknown, radxaWsUrl: string): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return this.sendRaw(payload);
     }
@@ -470,7 +509,7 @@ export class TelemetryBridgeClient {
         try {
           oneShot.send(JSON.stringify(payload));
         } finally {
-          window.setTimeout(() => oneShot.close(1000, 'Preflight sent'), 250);
+          window.setTimeout(() => oneShot.close(1000, 'GCS command sent'), 250);
         }
       };
       return true;

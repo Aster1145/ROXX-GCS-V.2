@@ -92,6 +92,22 @@ export interface DetectedTarget {
   bboxHint: { w: number; h: number };
 }
 
+export type BatteryCellOption = 'AUTO' | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12;
+
+export interface BatteryProfileConfig {
+  cells: BatteryCellOption;
+  capacityMah: number | 'AUTO';
+}
+
+export type FcProfileOption =
+  | 'AUTO'
+  | 'Pixhawk 6C'
+  | 'Zerodrag Strix H7'
+  | 'Cube Orange+'
+  | 'Matek H743'
+  | 'SpeedyBee F405/F7'
+  | 'Generic MAVLink';
+
 export interface PowerTelemetry {
   packVoltage: number;
   packCurrent: number;
@@ -99,9 +115,10 @@ export interface PowerTelemetry {
   remainingPct: number;
   mahUsed: number;
   mahCapacity: number;
+  cellCount: number;
   packTempC: number;
   batteryTempC: number;
-  cells: [number, number, number, number, number, number];
+  cells: number[];
   cellDeltaMv: number;
   cellWarning: RailHealth;
   estFlightMin: number;
