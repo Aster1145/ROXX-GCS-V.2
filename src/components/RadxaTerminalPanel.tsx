@@ -80,7 +80,7 @@ interface RadxaTerminalPanelProps {
 }
 
 export const RadxaTerminalPanel: React.FC<RadxaTerminalPanelProps> = ({
-  dataSource,
+  dataSource: _dataSource,
   compact = false,
   onCloseDrawer,
 }) => {
@@ -93,6 +93,7 @@ export const RadxaTerminalPanel: React.FC<RadxaTerminalPanelProps> = ({
 
   const [status, setStatus] = useState<SshStatus>('disconnected');
   const [statusMessage, setStatusMessage] = useState('Ready to connect');
+  const [sshMode, setSshMode] = useState<'real' | 'sim'>(() => (isTauriRuntime() ? 'real' : 'sim'));
   const [isSimShell, setIsSimShell] = useState(false);
 
   const [presets, setPresets] = useState<AlgoPreset[]>(loadPresets);
@@ -496,8 +497,7 @@ export const RadxaTerminalPanel: React.FC<RadxaTerminalPanelProps> = ({
 
     fitRef.current?.fit();
 
-    const useSim = dataSource === 'SIMULATION' || !isTauriRuntime();
-    if (useSim) {
+    if (sshMode === 'sim') {
       stopSimStream();
       setIsSimShell(true);
       setStatus('connected');
@@ -506,6 +506,16 @@ export const RadxaTerminalPanel: React.FC<RadxaTerminalPanelProps> = ({
       term.writeln("\x1b[90mType 'help' or click an Algorithm Quick-Run button above.\x1b[0m");
       writeSimPrompt(term);
       term.focus();
+      return;
+    }
+
+    if (!isTauriRuntime()) {
+      setStatus('error');
+      setStatusMessage('Real SSH requires the desktop app (npm run tauri dev)');
+      term.writeln(
+        '\x1b[33m[Real SSH] Native SSH PTY requires the Tauri desktop app (run `npm run tauri dev` or open ROXX GCS.app).\x1b[0m',
+      );
+      term.writeln('\x1b[90mSwitch the toggle above to "Sim" to test offline in the browser.\x1b[0m');
       return;
     }
 
@@ -591,11 +601,34 @@ export const RadxaTerminalPanel: React.FC<RadxaTerminalPanelProps> = ({
               Dragon Q6A SSH
             </span>
             <span className={`h-2 w-2 rounded-full shrink-0 ${statusDotClass}`} title={statusMessage} />
-            {isSimShell && status === 'connected' && (
-              <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                SIM
-              </span>
-            )}
+            <div className="inline-flex rounded border border-white/[0.08] bg-[#0b0e14] p-0.5 text-[10px]">
+              <button
+                type="button"
+                disabled={status === 'connected'}
+                onClick={() => setSshMode('real')}
+                className={`rounded px-1.5 py-0.5 font-medium transition-colors disabled:opacity-60 ${
+                  sshMode === 'real'
+                    ? 'bg-sky-500/20 text-sky-200 border border-sky-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+                title="Connect to real Companion / Pi 5 / Dragon Q6A over SSH"
+              >
+                Real SSH
+              </button>
+              <button
+                type="button"
+                disabled={status === 'connected'}
+                onClick={() => setSshMode('sim')}
+                className={`rounded px-1.5 py-0.5 font-medium transition-colors disabled:opacity-60 ${
+                  sshMode === 'sim'
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+                title="Use local simulated shell"
+              >
+                Sim
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
